@@ -33,7 +33,10 @@ jobs:
           & $vswhere -latest -products * -format json |
             ConvertFrom-Json |
             ForEach-Object { '{0} {1}' -f $_.displayName, $_.catalog.productDisplayVersion }
-          $msbuild = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe' |
+          # The 64-bit MSBuild is required: the WDK targets pick the directory of
+          # stampinf.exe from PROCESSOR_ARCHITECTURE, which reads "x86" in the
+          # 32-bit MSBuild, and the NuGet WDK ships no x86 stampinf.
+          $msbuild = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\amd64\MSBuild.exe' |
             Select-Object -First 1
           if (-not $msbuild) { throw 'MSBuild.exe not found' }
           "MSBUILD=$msbuild" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
