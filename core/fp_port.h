@@ -11,9 +11,28 @@
 #ifndef FOSSPCAP_CORE_PORT_H
 #define FOSSPCAP_CORE_PORT_H
 
+#if defined(_KERNEL_MODE)
+/*
+ * Windows kernel build (the compiler defines _KERNEL_MODE under /kernel).
+ * The compiler's <stdint.h> cannot be mixed with the kernel CRT headers, so
+ * the fixed-width types are taken from <basetsd.h> instead.
+ */
+#include <stddef.h>
+#include <string.h>
+#include <basetsd.h>
+typedef UINT8  uint8_t;
+typedef UINT16 uint16_t;
+typedef INT32  int32_t;
+typedef UINT32 uint32_t;
+typedef UINT64 uint64_t;
+#ifndef UINT32_MAX
+#define UINT32_MAX 0xffffffffu
+#endif
+#else
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#endif
 
 #define FP_STATIC_ASSERT(cond, name) typedef char fp_static_assert_##name[(cond) ? 1 : -1]
 
