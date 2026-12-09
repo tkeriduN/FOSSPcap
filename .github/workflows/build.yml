@@ -33,18 +33,27 @@ jobs:
           & $vswhere -latest -products * -format json |
             ConvertFrom-Json |
             ForEach-Object { '{0} {1}' -f $_.displayName, $_.catalog.productDisplayVersion }
+          $msbuild = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe' |
+            Select-Object -First 1
+          if (-not $msbuild) { throw 'MSBuild.exe not found' }
+          "MSBUILD=$msbuild" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Restore WDK packages
         run: nuget restore packages.config -PackagesDirectory packages
 
+      # Printed so that the log shows which kit the build resolved to.
+      - name: Show build properties
+        shell: pwsh
+        run: |
+          Get-ChildItem packages -Directory | ForEach-Object { $_.Name }
+          & $env:MSBUILD driver\fosspcap.vcxproj /nologo `
+            "/p:Configuration=${{ matrix.configuration }}" "/p:Platform=${{ matrix.platform }}" `
+            "-getProperty:WDK_NuGet,WindowsTargetPlatformVersion,TargetPlatformVersion,LatestTargetPlatformVersion,WindowsSdkDir,WDKContentRoot,WDKBinRoot,InfToolPath,Inf2CatToolPath,VisualStudioVersion"
+
       - name: Build driver
         shell: pwsh
         run: |
-          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-          $msbuild = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe' |
-            Select-Object -First 1
-          if (-not $msbuild) { throw 'MSBuild.exe not found' }
-          & $msbuild driver\fosspcap.vcxproj /m /nologo /v:minimal `
+          & $env:MSBUILD driver\fosspcap.vcxproj /m /nologo /v:minimal `
             "/p:Configuration=${{ matrix.configuration }}" "/p:Platform=${{ matrix.platform }}"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

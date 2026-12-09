@@ -41,11 +41,13 @@
  *     signatures follow the way libpcap's pcap-npf.c calls them.
  * Modifications Copyright (c) 2026, Isak Adamssvärd and the FOSSPcap
  * contributors, under the same licence.
- *
- * Include <winsock2.h> and <windows.h> before this header.
  */
 #ifndef __PACKET32
 #define __PACKET32
+
+/* libpcap includes this header before any Windows header, so it must stand alone. */
+#include <winsock2.h>
+#include <windows.h>
 
 /*
  * Tells libpcap that the monitor-mode functions below exist and that the
