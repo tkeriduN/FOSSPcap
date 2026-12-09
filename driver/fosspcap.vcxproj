@@ -81,5 +81,10 @@
   <ItemGroup>
     <Inf Include="fosspcap.inf" />
   </ItemGroup>
+  <ItemGroup>
+    <!-- Put the built driver in the package folder next to the INF, where
+         Inf2Cat expects to find it. -->
+    <FilesToPackage Include="$(TargetPath)" />
+  </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>
