@@ -59,6 +59,14 @@
     <Link>
       <AdditionalDependencies>$(DDK_LIB_PATH)ndis.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
+    <DriverSign>
+      <!-- signtool requires an explicit digest algorithm. -->
+      <FileDigestAlgorithm>SHA256</FileDigestAlgorithm>
+    </DriverSign>
+    <Inf>
+      <!-- DriverVer version; keep in step with version.h. -->
+      <TimeStamp>0.1.0.0</TimeStamp>
+    </Inf>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="driver.c" />
