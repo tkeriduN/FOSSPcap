@@ -1,0 +1,133 @@
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  driver:
+    name: driver ${{ matrix.platform }} ${{ matrix.configuration }}
+    # Visual Studio 2026 image. The WDK itself comes from NuGet (packages.config),
+    # because the hosted images only carry the Visual Studio driver extension.
+    runs-on: windows-2025-vs2026
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [x64, ARM64]
+        configuration: [Release]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Show toolchain
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          & $vswhere -latest -products * -format json |
+            ConvertFrom-Json |
+            ForEach-Object { '{0} {1}' -f $_.displayName, $_.catalog.productDisplayVersion }
+
+      - name: Restore WDK packages
+        run: nuget restore packages.config -PackagesDirectory packages
+
+      - name: Build driver
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $msbuild = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe' |
+            Select-Object -First 1
+          if (-not $msbuild) { throw 'MSBuild.exe not found' }
+          & $msbuild driver\fosspcap.vcxproj /m /nologo /v:minimal `
+            "/p:Configuration=${{ matrix.configuration }}" "/p:Platform=${{ matrix.platform }}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: List driver package
+        shell: pwsh
+        run: Get-ChildItem -Recurse build\driver | Select-Object FullName, Length | Format-Table -AutoSize
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: driver-${{ matrix.platform }}-${{ matrix.configuration }}
+          path: build/driver/${{ matrix.platform }}/${{ matrix.configuration }}
+          if-no-files-found: error
+
+  usermode:
+    name: usermode ${{ matrix.arch }}
+    runs-on: windows-2025-vs2026
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, ARM64, Win32]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+
+      - name: Install flex and bison
+        run: choco install winflexbison3 --version=2.5.24.20210105 --no-progress -y
+
+      # Build directories live outside the checkout so that nothing in the
+      # repository (for example driver/Directory.Build.props) leaks into them.
+      - name: Build Packet.dll and assemble the SDK
+        shell: pwsh
+        run: |
+          cmake -S . -B "$env:RUNNER_TEMP\fosspcap" -A ${{ matrix.arch }} "-DCMAKE_INSTALL_PREFIX=$env:RUNNER_TEMP\sdk"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build "$env:RUNNER_TEMP\fosspcap" --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --install "$env:RUNNER_TEMP\fosspcap" --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # libpcap is configured as its own top-level project: its CMake looks for
+      # ../../version.h relative to its source directory, which is our version.h.
+      - name: Build wpcap.dll from libpcap
+        shell: pwsh
+        run: |
+          cmake -S wpcap\libpcap -B "$env:RUNNER_TEMP\wpcap" -A ${{ matrix.arch }} `
+            "-DPacket_ROOT=$env:RUNNER_TEMP\sdk" -DLIBRARY_NAME=wpcap `
+            -DENABLE_REMOTE=OFF -DDISABLE_DAG=ON -DDISABLE_SNF=ON
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build "$env:RUNNER_TEMP\wpcap" --config Release --target wpcap
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Check wpcap.dll exports
+        shell: pwsh
+        run: |
+          $dll = Get-ChildItem -Recurse "$env:RUNNER_TEMP\wpcap" -Filter wpcap.dll | Select-Object -First 1
+          if (-not $dll) { throw 'wpcap.dll was not built' }
+          Copy-Item $dll.FullName "$env:RUNNER_TEMP\sdk\"
+          .\scripts\ci\check-exports.ps1 -Dll $dll.FullName -List tests\abi\wpcap-required-exports.txt
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: usermode-${{ matrix.arch }}
+          path: ${{ runner.temp }}/sdk
+          if-no-files-found: error
+
+  scripts:
+    name: PowerShell scripts parse
+    runs-on: windows-2025-vs2026
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Parse every script
+        shell: pwsh
+        run: |
+          $failed = $false
+          foreach ($file in Get-ChildItem -Recurse scripts -Filter *.ps1) {
+            $tokens = $null; $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) {
+              $failed = $true
+              foreach ($e in $errors) { Write-Host ('{0}:{1}: {2}' -f $file.Name, $e.Extent.StartLineNumber, $e.Message) }
+            } else {
+              Write-Host "ok  $($file.Name)"
+            }
+          }
+          if ($failed) { exit 1 }

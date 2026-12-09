@@ -1,0 +1,86 @@
+;
+; FOSSPcap NDIS lightweight filter driver.
+;
+; SPDX-License-Identifier: BSD-3-Clause
+;
+; An NDIS filter must be installed through INetCfg (for example netcfg.exe),
+; not through SetupAPI. Component ID: fosspcap_lwf.
+;
+; The strings in [Inst_Ndi] and the service name must match driver/fosspcap.h.
+; $ARCH$ and DriverVer are filled in by stampinf during the build.
+;
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = NetService
+ClassGUID   = {4D36E974-E325-11CE-BFC1-08002BE10318}
+Provider    = %Provider%
+CatalogFile = fosspcap.cat
+DriverVer   =
+PnpLockdown = 1
+
+[Manufacturer]
+%Provider% = FOSSPcap,NT$ARCH$
+
+[FOSSPcap.NT$ARCH$]
+%FilterDesc% = Install, fosspcap_lwf
+
+[Install]
+AddReg           = Inst_Ndi
+; NCF_LW_FILTER
+Characteristics  = 0x40000
+NetCfgInstanceId = "{E06B9A78-E24F-41A5-8C86-908362D4FAB2}"
+CopyFiles        = FOSSPcap.CopyFiles
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+fosspcap.sys = 1,,
+
+[DestinationDirs]
+DefaultDestDir     = 12
+FOSSPcap.CopyFiles = 12
+
+[FOSSPcap.CopyFiles]
+fosspcap.sys
+
+[Inst_Ndi]
+HKR, Ndi,            Service,          , "fosspcap"
+HKR, Ndi,            CoServices,       0x00010000, "fosspcap"
+HKR, Ndi,            HelpText,         , %HelpText%
+; A modifying filter (2): required to originate sends. "custom" is the generic
+; filter class for filters that do not belong to a Microsoft-defined class.
+HKR, Ndi,            FilterClass,      , custom
+HKR, Ndi,            FilterType,       0x00010001, 2
+; Optional (2): if this filter fails to attach, the network stack still comes up.
+HKR, Ndi,            FilterRunType,    0x00010001, 2
+HKR, Ndi\Interfaces, UpperRange,       , "noupper"
+HKR, Ndi\Interfaces, LowerRange,       , "nolower"
+HKR, Ndi\Interfaces, FilterMediaTypes, , "ethernet, wan, ppip"
+
+[Install.Services]
+AddService = fosspcap,, FOSSPcap.Service
+
+[FOSSPcap.Service]
+DisplayName    = %ServiceDesc%
+Description    = %ServiceDesc%
+; SERVICE_KERNEL_DRIVER
+ServiceType    = 1
+; SERVICE_SYSTEM_START
+StartType      = 1
+; SERVICE_ERROR_NORMAL
+ErrorControl   = 1
+ServiceBinary  = %12%\fosspcap.sys
+LoadOrderGroup = NDIS
+
+[Install.Remove.Services]
+; SPSVCINST_STOPSERVICE
+DelService = fosspcap, 0x200
+
+[Strings]
+Provider    = "FOSSPcap project"
+DiskName    = "FOSSPcap installation media"
+FilterDesc  = "FOSSPcap Packet Capture Filter"
+ServiceDesc = "FOSSPcap Packet Capture Filter"
+HelpText    = "Free and open-source packet capture and injection for Windows."

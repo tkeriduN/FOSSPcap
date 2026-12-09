@@ -1,0 +1,20 @@
+FOSSPcap
+Copyright (c) 2026, Isak Adamssvärd and the FOSSPcap contributors.
+Licensed under the BSD 3-Clause License (see LICENSE).
+
+Third-party material
+====================
+
+libpcap (wpcap/libpcap, git submodule)
+  Copyright (c) The Regents of the University of California, The Tcpdump
+  Group and other contributors. BSD 3-Clause; see wpcap/libpcap/LICENSE.
+  Built unmodified into wpcap.dll.
+
+WinPcap Packet32.h (basis for include/Packet32.h)
+  Copyright (c) 1999 - 2005 NetGroup, Politecnico di Torino (Italy)
+  Copyright (c) 2005 - 2007 CACE Technologies, Davis (California)
+  BSD 3-Clause; the full notice is retained at the top of include/Packet32.h.
+
+FOSSPcap is an independent project. It is not affiliated with, endorsed by or
+derived from Npcap or the Nmap Project. "Npcap" and "Nmap" are trademarks of
+their respective owners and are mentioned only to describe interoperability.
