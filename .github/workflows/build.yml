@@ -164,6 +164,16 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # Whether a test-signed driver could be loaded on the hosted runner, which
+      # cannot be rebooted. Informational only.
+      - name: Show driver signing policy of the runner
+        shell: pwsh
+        run: |
+          'Boot options: ' + (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control').SystemStartOptions
+          try { "Secure Boot: $(Confirm-SecureBootUEFI)" } catch { "Secure Boot: $($_.Exception.Message)" }
+          bcdedit /enum '{current}'
+          $global:LASTEXITCODE = 0
+
       - name: Parse every script
         shell: pwsh
         run: |
