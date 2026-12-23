@@ -348,7 +348,7 @@ test_no_such_device(void)
     if (p == NULL)
         die("pcap_create", errbuf);
     rc = pcap_activate(p);
-    printf("      %s\n", pcap_statustostr(rc));
+    printf("      %s: %s\n", pcap_statustostr(rc), pcap_geterr(p));
     check(rc == PCAP_ERROR_NO_SUCH_DEVICE, "an unknown adapter is reported as such");
     pcap_close(p);
 }
