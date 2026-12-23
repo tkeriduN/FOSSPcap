@@ -5,7 +5,8 @@
  *   fuzz_ioctl <seconds> [adapter GUID]
  *
  * With a GUID it also sends random frames on that adapter, as fast as possible,
- * and turns promiscuous mode on and off.
+ * and turns promiscuous mode on and off. Two more threads then make requests on
+ * handles that are being closed.
  * Use an adapter without a network behind it.
  *
  * SPDX-License-Identifier: BSD-3-Clause
@@ -227,6 +228,85 @@ worker(void *param)
     return 0;
 }
 
+/* ---- Requests on a handle that is being closed ---- */
+
+static struct {
+    HANDLE        handle;
+    DWORD         code;
+    volatile LONG round;    /* the closing thread has prepared this one */
+    volatile LONG answered; /* the requesting thread is done with this one */
+    volatile LONG stop;
+    LONG          refused;
+} g_race;
+
+static DWORD WINAPI
+race_requests(void *param)
+{
+    HANDLE done = CreateEventW(NULL, TRUE, FALSE, NULL);
+    fp_u32_req on = {1};
+    fp_adapter_info info;
+    LONG round = 0;
+    DWORD n;
+    BOOL ok;
+
+    (void)param;
+    if (done == NULL)
+        return 1;
+    for (;;) {
+        while (g_race.round == round && !g_race.stop)
+            YieldProcessor();
+        if (g_race.stop)
+            break;
+        round++;
+        if (g_race.code == FP_IOCTL_BIND)
+            ok = control(g_race.handle, done, FP_IOCTL_BIND, g_send_guid, 16, &info, sizeof(info), &n);
+        else
+            ok = control(g_race.handle, done, FP_IOCTL_SET_PROMISCUOUS, &on, sizeof(on), NULL, 0, &n);
+        if (!ok)
+            g_race.refused++;
+        InterlockedExchange(&g_race.answered, round);
+    }
+    CloseHandle(done);
+    return 0;
+}
+
+/*
+ * The handle has no lock here, unlike above: the request may come before,
+ * during or after the close. No other handle that the thread could hit by
+ * mistake is bound to an adapter with a network.
+ */
+static DWORD WINAPI
+race_closes(void *param)
+{
+    HANDLE done = CreateEventW(NULL, TRUE, FALSE, NULL);
+    uint32_t rng = g_seed | 1u, wait;
+    fp_adapter_info info;
+    DWORD n;
+
+    (void)param;
+    if (done == NULL) {
+        InterlockedExchange(&g_race.stop, 1);
+        return 1;
+    }
+    while (GetTickCount64() < g_end) {
+        g_race.handle = open_device();
+        if (g_race.handle == INVALID_HANDLE_VALUE)
+            continue;
+        g_race.code = (next(&rng) % 2 == 0) ? FP_IOCTL_BIND : FP_IOCTL_SET_PROMISCUOUS;
+        if (g_race.code != FP_IOCTL_BIND)
+            control(g_race.handle, done, FP_IOCTL_BIND, g_send_guid, 16, &info, sizeof(info), &n);
+        InterlockedIncrement(&g_race.round);
+        for (wait = next(&rng) % 2048; wait != 0; wait--)
+            YieldProcessor();
+        CloseHandle(g_race.handle);
+        while (g_race.answered != g_race.round)
+            YieldProcessor();
+    }
+    InterlockedExchange(&g_race.stop, 1);
+    CloseHandle(done);
+    return 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -235,8 +315,8 @@ main(int argc, char **argv)
     fp_version_info version;
     WCHAR text[64];
     CLSID guid;
-    HANDLE threads[THREADS], device, done;
-    DWORD n, code;
+    HANDLE threads[THREADS + 2], device, done;
+    DWORD n, code, count = THREADS;
     uintptr_t i;
     int failed = 0;
 
@@ -281,8 +361,14 @@ main(int argc, char **argv)
         if (threads[i] == NULL)
             return 1;
     }
-    WaitForMultipleObjects(THREADS, threads, TRUE, INFINITE);
-    for (i = 0; i < THREADS; i++) {
+    if (g_sending) {
+        threads[count++] = CreateThread(NULL, 0, race_requests, NULL, 0, NULL);
+        threads[count++] = CreateThread(NULL, 0, race_closes, NULL, 0, NULL);
+        if (threads[count - 1] == NULL || threads[count - 2] == NULL)
+            return 1;
+    }
+    WaitForMultipleObjects(count, threads, TRUE, INFINITE);
+    for (i = 0; i < count; i++) {
         if (!GetExitCodeThread(threads[i], &code) || code != 0)
             failed = 1;
     }
@@ -293,6 +379,8 @@ main(int argc, char **argv)
         failed = 1;
     if (g_sending && g_sent == 0)
         failed = 1;
+    if (g_sending)
+        printf("%ld handles closed during a request, which was refused %ld times\n", g_race.round, g_race.refused);
     printf("%lld requests, %lld succeeded, %lld frames sent: %s\n", g_requests, g_succeeded, g_sent,
            failed ? "FAIL" : "PASS");
     return failed;

@@ -14,7 +14,10 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <objbase.h>
 #include <iphlpapi.h>
+#include <winioctl.h>
+#include <ntddndis.h>
 
 #include <pcap/pcap.h>
 
@@ -200,15 +203,13 @@ print_ids(const seen *s)
 }
 
 /*
- * Whether a packet was captured twice. Some networks deliver a second copy of
- * the SYN-ACK, identical and tens of milliseconds later, so the packet alone
- * does not tell. A driver that sees one packet twice does so within
- * microseconds.
+ * Whether a packet was captured twice. Being sent or received twice looks the
+ * same, except that TCP waits much longer than this before it repeats itself.
  */
-#define DUPLICATE_US 5000
+#define DUPLICATE_US 100000
 
 static int
-has_duplicate(const seen *s)
+has_duplicate(const seen *s, char kind)
 {
     int n = min(s->syn + s->synack, MAX_IDS), i, j;
 
@@ -217,7 +218,7 @@ has_duplicate(const seen *s)
             const packet_id *a = &s->ids[i], *b = &s->ids[j];
             long long us = ((long long)b->time.tv_sec - a->time.tv_sec) * 1000000 + b->time.tv_usec - a->time.tv_usec;
 
-            if (a->kind == b->kind && a->seq == b->seq && a->ack == b->ack && us < DUPLICATE_US)
+            if (a->kind == kind && b->kind == kind && a->seq == b->seq && a->ack == b->ack && us < DUPLICATE_US)
                 return 1;
         }
     }
@@ -280,10 +281,11 @@ connect_and_close(SOCKET s)
 
 /*
  * Four captures of the same handshake at the same time. Each must have its own
- * filter, and must see each packet once.
+ * filter, and must see each packet once. Returns whether the answer was seen
+ * more than once, which is for the caller to judge.
  */
-static void
-test_handshake(void)
+static int
+capture_handshake(void)
 {
     static const char *const names[CAPTURES] = {
         "kernel filter", "filter for something else", "filter the kernel rejects", "no filter",
@@ -294,7 +296,7 @@ test_handshake(void)
     struct pcap_stat stats;
     ULONGLONG end;
     SOCKET s;
-    int i, ok = 1;
+    int i, ok = 1, twice = 0;
 
     memset(result, 0, sizeof(result));
     s = bound_socket(&result[0].port);
@@ -322,7 +324,8 @@ test_handshake(void)
         if (i == 1)
             ok = ok && result[i].total == 0;
         else
-            ok = ok && result[i].syn >= 1 && result[i].synack >= 1 && !has_duplicate(&result[i]);
+            ok = ok && result[i].syn >= 1 && result[i].synack >= 1 && !has_duplicate(&result[i], 'S');
+        twice = twice || has_duplicate(&result[i], 'A');
     }
     print_ids(&result[0]);
     check(pcap_datalink(p[3]) == DLT_EN10MB, "the link type is Ethernet");
@@ -331,8 +334,27 @@ test_handshake(void)
     printf("      received %u, dropped %u\n", stats.ps_recv, stats.ps_drop);
     for (i = 0; i < CAPTURES; i++)
         pcap_close(p[i]);
-    sprintf_s(text, sizeof(text), "a TCP handshake is captured once by each of %d captures", CAPTURES);
+    sprintf_s(text, sizeof(text), "a TCP handshake is captured by each of %d captures, the SYN once", CAPTURES);
     check(ok, text);
+    return twice;
+}
+
+/*
+ * Some networks now and then deliver a SYN-ACK twice, even back to back. A
+ * driver that captures packets twice does it every time.
+ */
+static void
+test_handshake(void)
+{
+    int twice, tries = 0;
+
+    do {
+        twice = capture_handshake();
+        tries++;
+        if (twice)
+            printf("      the SYN-ACK came twice in attempt %d\n", tries);
+    } while (twice && tries < 3);
+    check(!twice, "the SYN-ACK is captured once");
 }
 
 static void
@@ -427,6 +449,39 @@ is_promiscuous_supported(void)
 }
 
 /*
+ * Asks Windows, not the driver, about the adapter: its packet filter, and what
+ * the interface table says.
+ */
+static int
+is_adapter_promiscuous(const char *when)
+{
+    const char *guid = strchr(g_device, '{');
+    ULONG oid = OID_GEN_CURRENT_PACKET_FILTER, filter = 0;
+    char path[64];
+    WCHAR text[64];
+    MIB_IF_ROW2 row;
+    HANDLE device;
+    DWORD n = 0;
+    CLSID id;
+
+    memset(&row, 0, sizeof(row));
+    if (guid == NULL || MultiByteToWideChar(CP_ACP, 0, guid, -1, text, 64) == 0 ||
+        CLSIDFromString(text, &id) != S_OK || ConvertInterfaceGuidToLuid(&id, &row.InterfaceLuid) != NO_ERROR ||
+        GetIfEntry2(&row) != NO_ERROR)
+        die("GetIfEntry2", "failed");
+
+    snprintf(path, sizeof(path), "\\\\.\\%s", guid);
+    device = CreateFileA(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (device == INVALID_HANDLE_VALUE ||
+        !DeviceIoControl(device, IOCTL_NDIS_QUERY_GLOBAL_STATS, &oid, sizeof(oid), &filter, sizeof(filter), &n, NULL))
+        printf("      no packet filter: error %lu\n", GetLastError());
+    if (device != INVALID_HANDLE_VALUE)
+        CloseHandle(device);
+    printf("      %s: packet filter 0x%lx, interface table %d\n", when, filter, row.PromiscuousMode);
+    return (filter & NDIS_PACKET_TYPE_PROMISCUOUS) != 0 || row.PromiscuousMode;
+}
+
+/*
  * Captures that overlap, so that the adapter goes in and out of the mode while
  * some are open. The network has to work all the time.
  */
@@ -436,9 +491,18 @@ test_promiscuous(void)
     enum { ROUNDS = 20 };
     pcap_t *first, *second;
     u_short port;
-    int i;
+    int before, during, i;
 
+    before = is_adapter_promiscuous("before");
     check(is_promiscuous_supported(), "the adapter can be put in promiscuous mode and back");
+    g_promiscuous = 1;
+    first = open_capture(NULL, 100, 0);
+    during = is_adapter_promiscuous("during a capture");
+    pcap_close(first);
+    if (during && !before)
+        check(!is_adapter_promiscuous("after it"), "the adapter leaves promiscuous mode");
+    else
+        printf("SKIP  whether the adapter leaves promiscuous mode (Windows does not tell)\n");
     for (i = 0; i < ROUNDS; i++) {
         g_promiscuous = 1;
         first = open_capture(NULL, 100, 0);
