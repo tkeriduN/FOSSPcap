@@ -3,7 +3,7 @@
  * below this filter.
  *
  * Every frame in progress, and every thread that is sending one, is counted in
- * the gate of its module. NDIS is only allowed to finish a pause, and hence to
+ * the SendGuard of its module. NDIS is only allowed to finish a pause, and hence to
  * detach the module, when that count is zero. This is what keeps the module
  * alive without a reference count of its own.
  *
@@ -29,9 +29,7 @@ FpSendInit(PFP_MODULE Module)
 {
     NET_BUFFER_LIST_POOL_PARAMETERS params;
 
-    KeInitializeSpinLock(&Module->SendLock);
-    KeInitializeEvent(&Module->SendIdle, NotificationEvent, FALSE);
-    fp_gate_init(&Module->SendGate, FP_SEND_MAX_PENDING);
+    FpGuardInit(&Module->SendGuard, FP_SEND_MAX_PENDING);
     Module->Mtu = FP_SEND_DEFAULT_MTU;
 
     NdisZeroMemory(&params, sizeof(params));
@@ -49,7 +47,7 @@ _Use_decl_annotations_
 VOID
 FpSendCleanup(PFP_MODULE Module)
 {
-    NT_ASSERT(Module->SendGate.count == 0);
+    NT_ASSERT(Module->SendGuard.Gate.count == 0);
     if (Module->SendPool != NULL) {
         NdisFreeNetBufferListPool(Module->SendPool);
         Module->SendPool = NULL;
@@ -61,59 +59,18 @@ VOID
 FpSendStart(PFP_MODULE Module, PNDIS_RESTART_ATTRIBUTES Attributes)
 {
     PNDIS_RESTART_GENERAL_ATTRIBUTES general;
-    KIRQL irql;
 
-    KeAcquireSpinLock(&Module->SendLock, &irql);
     for (; Attributes != NULL; Attributes = Attributes->Next) {
         if (Attributes->Oid == OID_GEN_MINIPORT_RESTART_ATTRIBUTES &&
             Attributes->DataLength >= NDIS_SIZEOF_RESTART_GENERAL_ATTRIBUTES_REVISION_1) {
             general = (PNDIS_RESTART_GENERAL_ATTRIBUTES)Attributes->Data;
-            Module->Mtu = general->MtuSize;
+            WriteULongNoFence(&Module->Mtu, general->MtuSize);
         }
     }
-    fp_gate_open(&Module->SendGate);
-    KeReleaseSpinLock(&Module->SendLock, irql);
+    FpGuardOpen(&Module->SendGuard);
 }
 
-_Use_decl_annotations_
-VOID
-FpSendStop(PFP_MODULE Module)
-{
-    BOOLEAN idle;
-    KIRQL irql;
-
-    KeAcquireSpinLock(&Module->SendLock, &irql);
-    KeClearEvent(&Module->SendIdle);
-    idle = (BOOLEAN)(fp_gate_close(&Module->SendGate) != 0);
-    KeReleaseSpinLock(&Module->SendLock, irql);
-    if (idle) {
-        return;
-    }
-
-    (VOID)KeWaitForSingleObject(&Module->SendIdle, Executive, KernelMode, FALSE, NULL);
-
-    /*
-     * The event was set with the lock held. Once the lock has been acquired
-     * here, the thread that set it does not touch the module any more.
-     */
-    KeAcquireSpinLock(&Module->SendLock, &irql);
-    KeReleaseSpinLock(&Module->SendLock, irql);
-}
-
-/* The module must not be used after this, unless something else holds it. */
-static VOID
-FpSendLeave(_Inout_ PFP_MODULE Module, _In_ ULONG Count)
-{
-    KIRQL irql;
-
-    KeAcquireSpinLock(&Module->SendLock, &irql);
-    if (fp_gate_leave(&Module->SendGate, Count)) {
-        KeSetEvent(&Module->SendIdle, IO_NO_INCREMENT, FALSE);
-    }
-    KeReleaseSpinLock(&Module->SendLock, irql);
-}
-
-/* Enters the gate of the module that the handle is bound to. */
+/* Enters the guard of the module that the handle is bound to. */
 static NTSTATUS
 FpSendEnter(_In_ PFP_OPEN Open, _In_ ULONG Length, _Outptr_result_maybenull_ PFP_MODULE *Module)
 {
@@ -131,11 +88,10 @@ FpSendEnter(_In_ PFP_OPEN Open, _In_ ULONG Length, _Outptr_result_maybenull_ PFP
     } else if (module->MediaType != NdisMedium802_3) {
         status = STATUS_NOT_SUPPORTED;
     } else {
-        KeAcquireSpinLockAtDpcLevel(&module->SendLock);
-        if (fp_send_check(Length, module->Mtu) != FP_SEND_OK) {
+        if (fp_send_check(Length, ReadULongNoFence(&module->Mtu)) != FP_SEND_OK) {
             status = STATUS_INVALID_BUFFER_SIZE;
         } else {
-            switch (fp_gate_enter(&module->SendGate)) {
+            switch (FpGuardEnter(&module->SendGuard)) {
             case FP_GATE_ENTERED:
                 *Module = module;
                 status = STATUS_SUCCESS;
@@ -148,7 +104,6 @@ FpSendEnter(_In_ PFP_OPEN Open, _In_ ULONG Length, _Outptr_result_maybenull_ PFP
                 break;
             }
         }
-        KeReleaseSpinLockFromDpcLevel(&module->SendLock);
     }
     KeReleaseSpinLock(&g_FpModulesLock, irql);
     return status;
@@ -202,7 +157,6 @@ FpOpenWrite(PFP_OPEN Open, const UCHAR *Data, ULONG Length)
     LARGE_INTEGER delay;
     ULONGLONG deadline = KeQueryInterruptTime() + FP_SEND_PATIENCE * 10000ull;
     NTSTATUS status;
-    KIRQL irql;
 
     /*
      * A program that writes faster than the adapter sends is slowed down. The
@@ -222,7 +176,7 @@ FpOpenWrite(PFP_OPEN Open, const UCHAR *Data, ULONG Length)
 
     nbl = FpFrameCreate(module, Data, Length);
     if (nbl == NULL) {
-        FpSendLeave(module, 1);
+        FpGuardLeave(&module->SendGuard, 1);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
@@ -230,12 +184,10 @@ FpOpenWrite(PFP_OPEN Open, const UCHAR *Data, ULONG Length)
     FpCapture(module, nbl, FALSE, Open);
 
     /* One count for the frame, and one until this thread is done with NDIS. */
-    KeAcquireSpinLock(&module->SendLock, &irql);
-    fp_gate_hold(&module->SendGate);
-    KeReleaseSpinLock(&module->SendLock, irql);
+    FpGuardHold(&module->SendGuard);
 
     NdisFSendNetBufferLists(module->FilterHandle, nbl, NDIS_DEFAULT_PORT_NUMBER, 0);
-    FpSendLeave(module, 1);
+    FpGuardLeave(&module->SendGuard, 1);
     return STATUS_SUCCESS;
 }
 
@@ -275,6 +227,6 @@ FpSendNetBufferListsComplete(NDIS_HANDLE FilterModuleContext,
     }
     if (count != 0) {
         /* Last, because this may let the module go away. */
-        FpSendLeave(module, count);
+        FpGuardLeave(&module->SendGuard, count);
     }
 }

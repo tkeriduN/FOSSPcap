@@ -10,6 +10,7 @@
 #include <ndis.h>
 
 #include "capture.h"
+#include "hwfilter.h"
 #include "request.h"
 #include "send.h"
 
@@ -33,11 +34,18 @@
  *   3. FP_MODULE.OpensLock the list of handles bound to a module
  *   4. FP_OPEN.Lock        the capture state of one handle
  *
- * FP_MODULE.SendLock may be acquired with 2 held, and nothing is acquired under
- * it. Capturing takes only 3 (shared) and 4. It holds 3 for as long as it uses
+ * FP_GUARD.Lock may be acquired with 2 held. Nothing is acquired under it or
+ * under FP_MODULE.OidLock. Capturing takes only 3 (shared) and 4. It holds 3 for as long as it uses
  * a handle, so once a handle has been unlinked under 3 (exclusive) no packet
  * can reach it and it may be freed. No reference counts are needed.
  */
+
+/* Counts what uses a module, and waits for it to end. */
+typedef struct _FP_GUARD {
+    KSPIN_LOCK Lock;
+    fp_gate    Gate;
+    KEVENT     Idle; /* set when a closed gate becomes idle */
+} FP_GUARD, *PFP_GUARD;
 
 /* State of one filter module, i.e. one attachment to a network adapter. */
 typedef enum _FP_MODULE_STATE {
@@ -58,10 +66,22 @@ typedef struct _FP_MODULE {
     LIST_ENTRY    Opens;        /* FP_OPEN.Link, under OpensLock */
     volatile LONG OpenCount;    /* lets the data path skip an empty list */
     NDIS_HANDLE   SendPool;     /* NET_BUFFER_LISTs for frames that we send */
-    KSPIN_LOCK    SendLock;     /* protects Mtu and SendGate */
-    ULONG         Mtu;
-    fp_gate       SendGate;     /* sends in progress */
-    KEVENT        SendIdle;     /* set when a closed SendGate becomes idle */
+    FP_GUARD      SendGuard;    /* sends in progress; closed while paused */
+    volatile ULONG Mtu;
+    UCHAR         Mac[6];
+    BOOLEAN       HasMac;
+    volatile LONG Sift;         /* keep packets for others from the drivers above */
+
+    /* OID requests, see oid.c. */
+    FP_GUARD      OidGuard;     /* our own requests in progress; closed at detach */
+    KSPIN_LOCK    OidLock;      /* protects the next five */
+    BOOLEAN       FilterBusy;   /* the packet filter is being changed */
+    KEVENT        FilterFree;   /* set while FilterBusy is FALSE */
+    PNDIS_OID_REQUEST FilterQueued;
+    PNDIS_OID_REQUEST OidPending; /* clone of a request from above */
+    BOOLEAN       OidPendingIsFilter;
+    fp_hwfilter   HwFilter;     /* belongs to whoever has set FilterBusy */
+    ULONG         FilterValue;  /* likewise */
 } FP_MODULE, *PFP_MODULE;
 
 /* One handle to the control device. */
@@ -75,6 +95,7 @@ typedef struct _FP_OPEN {
     PKEVENT      Event;       /* wakes the reader; may be NULL */
     BOOLEAN      Removed;     /* the adapter went away */
     BOOLEAN      SkipOwn;     /* do not capture what this handle sends */
+    BOOLEAN      Promiscuous; /* wants packets for others; written under both locks */
 } FP_OPEN, *PFP_OPEN;
 
 extern NDIS_HANDLE g_FpFilterDriver;
@@ -88,6 +109,28 @@ PVOID FpAllocate(_In_ SIZE_T Size);
 _IRQL_requires_max_(DISPATCH_LEVEL)
 VOID FpFree(_In_opt_ PVOID Memory);
 
+/* guard.c. */
+_IRQL_requires_max_(DISPATCH_LEVEL)
+VOID FpGuardInit(_Out_ PFP_GUARD Guard, _In_ ULONG Max);
+
+_IRQL_requires_max_(DISPATCH_LEVEL)
+VOID FpGuardOpen(_Inout_ PFP_GUARD Guard);
+
+/* Lets nobody in any more, and waits for the others to leave. */
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID FpGuardClose(_Inout_ PFP_GUARD Guard);
+
+_IRQL_requires_max_(DISPATCH_LEVEL)
+fp_gate_result FpGuardEnter(_Inout_ PFP_GUARD Guard);
+
+/* One more count for somebody who is in. */
+_IRQL_requires_max_(DISPATCH_LEVEL)
+VOID FpGuardHold(_Inout_ PFP_GUARD Guard);
+
+/* What the guard protects must not be used after this. */
+_IRQL_requires_max_(DISPATCH_LEVEL)
+VOID FpGuardLeave(_Inout_ PFP_GUARD Guard, _In_ ULONG Count);
+
 /* device.c: the control device. */
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS FpDeviceCreate(VOID);
@@ -99,7 +142,7 @@ VOID FpDeviceDelete(VOID);
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS FpOpenCreate(_Outptr_ PFP_OPEN *Open);
 
-_IRQL_requires_max_(APC_LEVEL)
+_IRQL_requires_(PASSIVE_LEVEL)
 VOID FpOpenUnbind(_Inout_ PFP_OPEN Open);
 
 _IRQL_requires_max_(APC_LEVEL)
@@ -145,14 +188,26 @@ VOID FpSendCleanup(_Inout_ PFP_MODULE Module);
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID FpSendStart(_Inout_ PFP_MODULE Module, _In_opt_ PNDIS_RESTART_ATTRIBUTES Attributes);
 
-/* Stops sending and waits until nothing is in progress. */
-_IRQL_requires_(PASSIVE_LEVEL)
-VOID FpSendStop(_Inout_ PFP_MODULE Module);
-
 /* Sends one frame. */
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS FpOpenWrite(_In_ PFP_OPEN Open, _In_reads_bytes_(Length) const UCHAR *Data, _In_ ULONG Length);
 
 FILTER_SEND_NET_BUFFER_LISTS_COMPLETE FpSendNetBufferListsComplete;
+
+/* oid.c: OID requests and promiscuous mode. */
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID FpOidInit(_Inout_ PFP_MODULE Module, _In_ const NDIS_FILTER_ATTACH_PARAMETERS *AttachParameters);
+
+/* Waits for our own requests, and turns promiscuous mode off. */
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID FpOidStop(_Inout_ PFP_MODULE Module);
+
+/* The caller holds Open->RequestLock. Turning it off fails only without an adapter. */
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS FpOpenSetPromiscuous(_Inout_ PFP_OPEN Open, _In_ BOOLEAN Enable);
+
+FILTER_OID_REQUEST          FpOidRequest;
+FILTER_OID_REQUEST_COMPLETE FpOidRequestComplete;
+FILTER_CANCEL_OID_REQUEST   FpCancelOidRequest;
 
 #endif /* FOSSPCAP_DRIVER_H */

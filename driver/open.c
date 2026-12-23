@@ -56,6 +56,10 @@ FpOpenUnbind(PFP_OPEN Open)
     PFP_MODULE module;
     KIRQL irql;
 
+    FpOpenLock(Open);
+    (VOID)FpOpenSetPromiscuous(Open, FALSE);
+    FpOpenUnlock(Open);
+
     KeAcquireSpinLock(&g_FpModulesLock, &irql);
     module = Open->Module;
     if (module != NULL) {
@@ -402,6 +406,9 @@ FpOpenControl(PFP_OPEN Open,
         KeAcquireSpinLock(&Open->Lock, &irql);
         Open->SkipOwn = (request.value == FP_LOOPBACK_OFF);
         KeReleaseSpinLock(&Open->Lock, irql);
+        break;
+    case FP_IOCTL_SET_PROMISCUOUS:
+        status = FpOpenSetPromiscuous(Open, (BOOLEAN)(request.value != 0));
         break;
     case FP_IOCTL_GET_STATS:
         *BytesReturned = FpOpenGetStats(Open, Buffer);

@@ -379,18 +379,14 @@ PacketGetNetType(LPADAPTER AdapterObject, NetType *type)
 }
 
 /*
- * The driver does not change the adapter's packet filter yet, so a capture sees
- * what the computer itself receives and sends. Promiscuous mode is refused with
- * the error that makes libpcap carry on without it.
+ * Only promiscuous mode makes a difference: a capture always sees everything
+ * that the computer itself receives and sends. ERROR_NOT_SUPPORTED, if the
+ * adapter refuses, makes libpcap carry on without it.
  */
 BOOLEAN
 PacketSetHwFilter(LPADAPTER AdapterObject, ULONG Filter)
 {
-    if (AdapterObject == NULL)
-        return fail(ERROR_INVALID_PARAMETER);
-    if ((Filter & NDIS_PACKET_TYPE_PROMISCUOUS) != 0)
-        return fail(ERROR_NOT_SUPPORTED);
-    return TRUE;
+    return control_u32(AdapterObject, FP_IOCTL_SET_PROMISCUOUS, (Filter & NDIS_PACKET_TYPE_PROMISCUOUS) != 0);
 }
 
 BOOLEAN

@@ -3,8 +3,9 @@
  * filter modules.
  *
  * The filter observes traffic and never holds on to it: packets are copied
- * inside the send and receive handlers (recv.c) and passed on unchanged. All
- * that a module can have outstanding is frames that it sends itself (inject.c),
+ * inside the send and receive handlers (recv.c) and passed on unchanged, except
+ * that promiscuous mode adds packets that go no further than here. All that a
+ * module can have outstanding is frames that it sends itself (inject.c),
  * and it waits for those when it is paused.
  *
  * SPDX-License-Identifier: BSD-3-Clause
@@ -82,6 +83,9 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     chars.SendNetBufferListsHandler = FpSendNetBufferLists;
     chars.SendNetBufferListsCompleteHandler = FpSendNetBufferListsComplete;
     chars.ReceiveNetBufferListsHandler = FpReceiveNetBufferLists;
+    chars.OidRequestHandler = FpOidRequest;
+    chars.OidRequestCompleteHandler = FpOidRequestComplete;
+    chars.CancelOidRequestHandler = FpCancelOidRequest;
     /* Required of every filter that has a receive handler. */
     chars.StatusHandler = FpStatus;
 
@@ -169,6 +173,7 @@ FpAttach(NDIS_HANDLE NdisFilterHandle,
     module->HasGuid = FpParseMiniportName(AttachParameters->BaseMiniportName, &module->Guid);
     module->OpensLock = 0;
     InitializeListHead(&module->Opens);
+    FpOidInit(module, AttachParameters);
     status = FpSendInit(module);
     if (status != NDIS_STATUS_SUCCESS) {
         FpFree(module);
@@ -188,6 +193,7 @@ FpAttach(NDIS_HANDLE NdisFilterHandle,
         return status;
     }
 
+    FpGuardOpen(&module->OidGuard);
     KeAcquireSpinLock(&g_FpModulesLock, &irql);
     InsertTailList(&g_FpModules, &module->Link);
     KeReleaseSpinLock(&g_FpModulesLock, irql);
@@ -205,6 +211,7 @@ FpDetach(NDIS_HANDLE FilterModuleContext)
 
     /* Handles survive the module; their readers are told that it is gone. */
     FpModuleRemove(module);
+    FpOidStop(module);
     FpSendCleanup(module);
     FpFree(module);
 }
@@ -236,7 +243,7 @@ FpPause(NDIS_HANDLE FilterModuleContext,
      * completes the frames that this driver has sent itself.
      */
     InterlockedExchange(&module->State, FpModulePaused);
-    FpSendStop(module);
+    FpGuardClose(&module->SendGuard);
     return NDIS_STATUS_SUCCESS;
 }
 
