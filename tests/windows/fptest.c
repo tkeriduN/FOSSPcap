@@ -14,7 +14,6 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
-#include <objbase.h>
 #include <iphlpapi.h>
 #include <winioctl.h>
 #include <ntddndis.h>
@@ -448,28 +447,18 @@ is_promiscuous_supported(void)
     return ok;
 }
 
-/*
- * Asks Windows, not the driver, about the adapter: its packet filter, and what
- * the interface table says.
- */
+/* Asks Windows, not our driver, about the packet filter of the adapter. */
 static int
 is_adapter_promiscuous(const char *when)
 {
     const char *guid = strchr(g_device, '{');
     ULONG oid = OID_GEN_CURRENT_PACKET_FILTER, filter = 0;
     char path[64];
-    WCHAR text[64];
-    MIB_IF_ROW2 row;
     HANDLE device;
     DWORD n = 0;
-    CLSID id;
 
-    memset(&row, 0, sizeof(row));
-    if (guid == NULL || MultiByteToWideChar(CP_ACP, 0, guid, -1, text, 64) == 0 ||
-        CLSIDFromString(text, &id) != S_OK || ConvertInterfaceGuidToLuid(&id, &row.InterfaceLuid) != NO_ERROR ||
-        GetIfEntry2(&row) != NO_ERROR)
-        die("GetIfEntry2", "failed");
-
+    if (guid == NULL)
+        die(g_device, "no GUID");
     snprintf(path, sizeof(path), "\\\\.\\%s", guid);
     device = CreateFileA(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     if (device == INVALID_HANDLE_VALUE ||
@@ -477,8 +466,8 @@ is_adapter_promiscuous(const char *when)
         printf("      no packet filter: error %lu\n", GetLastError());
     if (device != INVALID_HANDLE_VALUE)
         CloseHandle(device);
-    printf("      %s: packet filter 0x%lx, interface table %d\n", when, filter, row.PromiscuousMode);
-    return (filter & NDIS_PACKET_TYPE_PROMISCUOUS) != 0 || row.PromiscuousMode;
+    printf("      %s: packet filter 0x%lx\n", when, filter);
+    return (filter & NDIS_PACKET_TYPE_PROMISCUOUS) != 0;
 }
 
 /*

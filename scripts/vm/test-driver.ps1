@@ -207,7 +207,11 @@ if ($DisableAdapter) {
 }
 
 if ($Uninstall) {
+    # The capture is in promiscuous mode. Windows may not know about it, though.
+    $adapterName = (Get-TargetAdapter).Name
+    $before = (Get-NetAdapter -Name $adapterName).PromiscuousMode
     Test-Removal 'capture and send while the driver is uninstalled' {
+        Write-Line "  promiscuous mode according to Windows: $before, during the capture $((Get-NetAdapter -Name $adapterName).PromiscuousMode)"
         & (Join-Path $PSScriptRoot 'install-dev.ps1') -Uninstall -WiresharkDir $WiresharkDir
     }
     $left = Get-CimInstance Win32_SystemDriver -Filter "Name='fosspcap'"
@@ -223,6 +227,8 @@ if ($Uninstall) {
     }
     Add-Result 'no certificate, service or DLLs are left' ($leftovers.Count -eq 0) "$($leftovers.Count) left"
     Add-Result 'the network works after uninstalling' (Wait-Network) 'no connection'
+    $after = (Get-NetAdapter -Name $adapterName).PromiscuousMode
+    Add-Result 'promiscuous mode is as before' ($after -eq $before) "before: $before, after: $after"
 }
 
 $dumps = @(Get-ChildItem "$env:SystemRoot\Minidump", "$env:SystemRoot\MEMORY.DMP" -ErrorAction SilentlyContinue)
