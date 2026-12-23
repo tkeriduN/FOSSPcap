@@ -11,34 +11,40 @@ virtual machine and take a snapshot before every install.
 3. Install Wireshark and Nmap **without** their bundled capture driver.
 4. Take a snapshot.
 
-## Installing a build
+## Installing and testing a build
 
-1. Download the `driver-x64-Release` artifact from the GitHub Actions run and
-   extract it, for example to `C:\temp\driver-x64-Release`.
-2. In an elevated PowerShell:
+1. Download the `vm-package-x64` artifact from the GitHub Actions run and
+   extract it, for example to `C:\temp\vm-package-x64`. It has the driver, the
+   DLLs, the test programs and these scripts.
+2. In an elevated PowerShell in that folder:
 
    ```powershell
    Set-ExecutionPolicy -Scope Process Bypass
-   .\install-dev.ps1 -PackageDir C:\temp\driver-x64-Release
+   .\install-dev.ps1 -PackageDir . -WiresharkDir "$env:ProgramFiles\Wireshark"
+   .\test-m2.ps1
    ```
 
-3. To remove it: `.\install-dev.ps1 -Uninstall`.
+3. To remove everything again:
+   `.\install-dev.ps1 -Uninstall -WiresharkDir "$env:ProgramFiles\Wireshark"`.
 
-Each run writes `fosspcap-vm-report.txt`. Attach it when reporting results.
+The scripts write `fosspcap-vm-report.txt` and `fosspcap-m2-report.txt`. Attach
+them when reporting results.
 
-## Milestone 0 checklist (empty filter)
+## Milestone 2 checklist (capture)
 
-The driver does nothing yet; this checks that it can be installed, loaded and
-removed safely. Run the steps in order and note anything unexpected, especially
-a bug check (blue screen) or loss of network connectivity.
+GitHub Actions already runs `test-m2.ps1` on Windows Server 2025, with the
+Driver Verifier checks that can be turned on without a reboot. This list is for
+what cannot be tested there. Run the steps in order and note anything
+unexpected, especially a bug check (blue screen) or loss of network
+connectivity.
 
 | # | Step | Expected |
 |---|---|---|
-| 1 | Install | Report shows the service `Running` and one binding per Ethernet adapter |
-| 2 | Browse the web, `ping` the gateway | Network works as before |
-| 3 | Disable and re-enable the network adapter | Adapter comes back, network works |
-| 4 | Sleep and resume the VM, if supported | Network works |
-| 5 | `verifier /standard /driver fosspcap.sys`, reboot, repeat steps 2-4 | No bug check |
-| 6 | Turn on Memory integrity (Windows Security > Device security > Core isolation), reboot | Driver still loads; report shows `HVCI running: True` |
-| 7 | Uninstall | Report shows `Service: not installed` and no driver store package; network works |
+| 1 | Install, then `.\test-m2.ps1` | `ALL PASSED` |
+| 2 | Start Wireshark as administrator, capture on the network adapter, browse the web, `ping` the gateway | Interfaces are listed with traffic graphs; each request and reply is shown once; the network works as before |
+| 3 | Stop and restart the capture, with the capture filter `icmp` | Stops at once; only ICMP is shown |
+| 4 | `verifier /standard /driver fosspcap.sys`, turn on Memory integrity (Windows Security > Device security > Core isolation), reboot | The driver loads |
+| 5 | `.\test-m2.ps1 -DisableAdapter -FuzzSeconds 600` | `ALL PASSED`; the report lists the verifier options |
+| 6 | Sleep and resume the VM during a Wireshark capture, if supported | The network works; the capture goes on or ends with an error |
+| 7 | `.\test-m2.ps1 -Uninstall` | `ALL PASSED` |
 | 8 | `verifier /reset`, reboot | - |
