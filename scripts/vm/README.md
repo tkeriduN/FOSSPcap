@@ -41,10 +41,15 @@ connectivity.
 | # | Step | Expected |
 |---|---|---|
 | 1 | Install, then `.\test-m2.ps1` | `ALL PASSED` |
-| 2 | Start Wireshark as administrator, capture on the network adapter, browse the web, `ping` the gateway | Interfaces are listed with traffic graphs; each request and reply is shown once; the network works as before |
+| 2 | Start Wireshark as administrator, open Capture > Options (Ctrl+K), capture on the network adapter, browse the web, `ping` the gateway | Each request and reply is shown once; the network works as before |
 | 3 | Stop and restart the capture, with the capture filter `icmp` | Stops at once; only ICMP is shown |
-| 4 | `verifier /standard /driver fosspcap.sys`, turn on Memory integrity (Windows Security > Device security > Core isolation), reboot | The driver loads |
+| 4 | `verifier /flags 0x020209BB /driver fosspcap.sys`, reboot | The driver loads. The flags are the standard checks and those for compatibility with memory integrity |
 | 5 | `.\test-m2.ps1 -DisableAdapter -FuzzSeconds 600` | `ALL PASSED`; the report lists the verifier options |
 | 6 | Sleep and resume the VM during a Wireshark capture, if supported | The network works; the capture goes on or ends with an error |
 | 7 | `.\test-m2.ps1 -Uninstall` | `ALL PASSED` |
 | 8 | `verifier /reset`, reboot | - |
+| 9 | With FOSSPcap **not** installed, turn on Memory integrity (Windows Security > Device security > Core isolation), reboot | Windows starts and `install-dev.ps1 -Uninstall` reports `HVCI running: True`. If not, the VM does not support it: skip step 10 |
+| 10 | Install, reboot, `.\test-m2.ps1` | `ALL PASSED`, and still `HVCI running: True` |
+
+Wireshark's start page says that local interfaces are unavailable. It only looks
+for a running service called `npcap` or `npf`; capturing works regardless.

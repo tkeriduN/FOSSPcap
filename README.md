@@ -15,6 +15,8 @@ What does not work yet:
 - Sending packets, and therefore Nmap's raw scans.
 - Promiscuous mode. Programs that ask for it carry on without it, and see what
   the computer itself sends and receives, broadcast and multicast included.
+- Wireshark's start page lists no interfaces, because it looks for a service with
+  Npcap's name. Capture > Options lists them.
 - Loopback traffic, and Wi-Fi monitor mode.
 - Capture without administrator rights.
 - VLAN tags that the network adapter has removed are not shown. With offloading,
