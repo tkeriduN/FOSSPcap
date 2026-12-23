@@ -146,7 +146,7 @@ PacketOpenAdapter(PCHAR AdapterName)
     if (!fp_device_control(adapter->pub.hFile, FP_IOCTL_BIND, &bind, sizeof(bind),
                            &adapter->info, sizeof(adapter->info), NULL)) {
         error = GetLastError();
-        if (error == ERROR_FILE_NOT_FOUND) /* STATUS_NO_SUCH_DEVICE */
+        if (error == ERROR_NO_SUCH_DEVICE) /* STATUS_NO_SUCH_DEVICE */
             error = ERROR_BAD_UNIT;
         goto fail_open;
     }
