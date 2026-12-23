@@ -48,6 +48,7 @@ static void
 resolve(const char *host, const char *port)
 {
     struct addrinfo hints, *result;
+    char text[INET_ADDRSTRLEN];
     struct sockaddr_in local;
     int len = sizeof(local);
     SOCKET s;
@@ -59,6 +60,7 @@ resolve(const char *host, const char *port)
         die("resolve", host);
     memcpy(&g_target, result->ai_addr, sizeof(g_target));
     freeaddrinfo(result);
+    printf("      target %s\n", inet_ntop(AF_INET, &g_target.sin_addr, text, sizeof(text)));
 
     s = socket(AF_INET, SOCK_DGRAM, 0);
     if (s == INVALID_SOCKET || connect(s, (struct sockaddr *)&g_target, sizeof(g_target)) != 0 ||
@@ -135,17 +137,60 @@ open_capture(const char *filter, int timeout, int immediate)
     return p;
 }
 
+/* What tells a packet captured twice from one that was sent twice. */
+typedef struct packet_id {
+    struct timeval time;
+    char           kind;
+    unsigned       ip_id, ttl, ip_checksum, length;
+    u_int          seq, ack;
+} packet_id;
+
+#define MAX_IDS 8
+
 typedef struct seen {
     u_short port; /* of the local end, host byte order */
     int     syn;
     int     synack;
     int     total;
+    packet_id ids[MAX_IDS];
 } seen;
 
 static unsigned
 get16(const u_char *p)
 {
     return ((unsigned)p[0] << 8) | p[1];
+}
+
+static void
+remember(seen *s, char kind, const struct pcap_pkthdr *h, const u_char *ip, const u_char *tcp)
+{
+    int n = s->syn + s->synack;
+    packet_id *id = &s->ids[n];
+
+    if (n >= MAX_IDS)
+        return;
+    id->time = h->ts;
+    id->kind = kind;
+    id->ip_id = get16(ip + 4);
+    id->ttl = ip[8];
+    id->ip_checksum = get16(ip + 10);
+    id->length = h->len;
+    id->seq = (get16(tcp + 4) << 16) | get16(tcp + 6);
+    id->ack = (get16(tcp + 8) << 16) | get16(tcp + 10);
+}
+
+static void
+print_ids(const seen *s)
+{
+    const packet_id *id;
+    int i;
+
+    for (i = 0; i < s->syn + s->synack && i < MAX_IDS; i++) {
+        id = &s->ids[i];
+        printf("        %ld.%06ld %s id 0x%04x ttl %u sum 0x%04x len %u seq %u ack %u\n",
+               (long)id->time.tv_sec, (long)id->time.tv_usec, (id->kind == 'S') ? "SYN    " : "SYN-ACK",
+               id->ip_id, id->ttl, id->ip_checksum, id->length, id->seq, id->ack);
+    }
 }
 
 static void
@@ -162,10 +207,14 @@ on_packet(u_char *user, const struct pcap_pkthdr *h, const u_char *data)
     if (h->caplen < 14 + ip_len + 20)
         return;
     tcp = ip + ip_len;
-    if ((tcp[13] & 0x12) == 0x02 && get16(tcp) == s->port)
+    if ((tcp[13] & 0x12) == 0x02 && get16(tcp) == s->port) {
+        remember(s, 'S', h, ip, tcp);
         s->syn++;
-    if ((tcp[13] & 0x12) == 0x12 && get16(tcp + 2) == s->port)
+    }
+    if ((tcp[13] & 0x12) == 0x12 && get16(tcp + 2) == s->port) {
+        remember(s, 'A', h, ip, tcp);
         s->synack++;
+    }
 }
 
 /* A socket with a local port, so that a filter can be set before connecting. */
@@ -247,6 +296,7 @@ test_handshake(void)
             else
                 ok = ok && result[i].syn == 1 && result[i].synack == 1;
         }
+        print_ids(&result[0]);
         if (attempt == 0) {
             check(pcap_datalink(p[3]) == DLT_EN10MB, "the link type is Ethernet");
             check(pcap_stats(p[3], &stats) == 0 && stats.ps_recv >= (u_int)result[3].total,
