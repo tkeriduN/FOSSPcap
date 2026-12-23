@@ -51,7 +51,9 @@ add_library(fosspcap_core STATIC
     core/capture.c
     core/record.c
     core/request.c
-    core/ring.c)
+    core/ring.c
+    core/send.c
+    core/sendqueue.c)
 target_include_directories(fosspcap_core PUBLIC core include)
 fp_set_warnings(fosspcap_core)
 
