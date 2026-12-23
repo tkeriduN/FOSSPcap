@@ -28,6 +28,7 @@ static struct sockaddr_in g_target;
 static struct in_addr g_local;
 static char g_device[256];
 static int g_failures;
+static int g_promiscuous; /* for open_capture() */
 
 static void
 check(int ok, const char *what)
@@ -128,6 +129,7 @@ open_capture(const char *filter, int timeout, int immediate)
     pcap_set_snaplen(p, 65535);
     pcap_set_timeout(p, timeout);
     pcap_set_immediate_mode(p, immediate);
+    pcap_set_promisc(p, g_promiscuous);
     rc = pcap_activate(p);
     if (rc < 0)
         die("pcap_activate", (rc == PCAP_ERROR) ? pcap_geterr(p) : pcap_statustostr(rc));
@@ -397,18 +399,66 @@ test_breakloop(void)
     pcap_close(p);
 }
 
-/* What Wireshark does by default; it must not fail although it has no effect. */
+/* Whether the adapter accepts promiscuous mode, which libpcap does not tell. */
+static int
+is_promiscuous_supported(void)
+{
+    HMODULE dll = GetModuleHandleW(L"Packet.dll");
+    LPADAPTER(*open_adapter)(PCHAR);
+    VOID(*close_adapter)(LPADAPTER);
+    BOOLEAN(*set_filter)(LPADAPTER, ULONG);
+    LPADAPTER adapter;
+    int ok;
+
+    if (dll == NULL)
+        die("Packet.dll", "not loaded");
+    *(FARPROC *)&open_adapter = GetProcAddress(dll, "PacketOpenAdapter");
+    *(FARPROC *)&close_adapter = GetProcAddress(dll, "PacketCloseAdapter");
+    *(FARPROC *)&set_filter = GetProcAddress(dll, "PacketSetHwFilter");
+    adapter = open_adapter(g_device);
+    if (adapter == NULL)
+        die("PacketOpenAdapter", "failed");
+    ok = set_filter(adapter, 0x20); /* NDIS_PACKET_TYPE_PROMISCUOUS */
+    if (!ok)
+        printf("      error %lu\n", GetLastError());
+    ok = set_filter(adapter, 0x20) == ok && set_filter(adapter, 0x0b) && set_filter(adapter, 0x0b) && ok;
+    close_adapter(adapter);
+    return ok;
+}
+
+/*
+ * Captures that overlap, so that the adapter goes in and out of the mode while
+ * some are open. The network has to work all the time.
+ */
 static void
 test_promiscuous(void)
 {
-    char errbuf[PCAP_ERRBUF_SIZE] = "";
-    pcap_t *p = pcap_open_live(g_device, 262144, 1, 100, errbuf);
+    enum { ROUNDS = 20 };
+    pcap_t *first, *second;
+    u_short port;
+    int i;
 
-    if (p == NULL)
-        printf("      %s\n", errbuf);
-    check(p != NULL, "a capture that asks for promiscuous mode opens");
-    if (p != NULL)
-        pcap_close(p);
+    check(is_promiscuous_supported(), "the adapter can be put in promiscuous mode and back");
+    for (i = 0; i < ROUNDS; i++) {
+        g_promiscuous = 1;
+        first = open_capture(NULL, 100, 0);
+        second = open_capture(NULL, 100, 0);
+        pcap_close(first);
+        if (i % 5 == 0)
+            connect_and_close(bound_socket(&port));
+        g_promiscuous = 0;
+        first = open_capture(NULL, 100, 0);
+        pcap_close(second);
+        if (i % 5 == 0)
+            connect_and_close(bound_socket(&port));
+        pcap_close(first);
+    }
+    check(1, "the network works while promiscuous mode is turned on and off");
+
+    printf("      and now in promiscuous mode:\n");
+    g_promiscuous = 1;
+    test_handshake();
+    g_promiscuous = 0;
 }
 
 static void
@@ -824,7 +874,7 @@ static int
 until_removed(void)
 {
     seen result = {0};
-    pcap_t *p = open_capture(NULL, 200, 0), *sender = open_capture("ether proto 0x1234", 200, 0);
+    pcap_t *p, *sender = open_capture("ether proto 0x1234", 200, 0);
     HANDLE thread = CreateThread(NULL, 0, send_thread, sender, 0, NULL);
     ULONGLONG end = GetTickCount64() + 120000;
     DWORD sent = 0, waited;
@@ -832,6 +882,8 @@ until_removed(void)
 
     if (thread == NULL)
         die("CreateThread", "failed");
+    g_promiscuous = 1; /* the driver has to turn it off by itself */
+    p = open_capture(NULL, 200, 0);
 
     printf("ready\n");
     fflush(stdout);
@@ -882,6 +934,9 @@ main(int argc, char **argv)
     test_send_queue();
     test_send_many();
     test_loopback();
+    g_promiscuous = 1;
+    test_arp();
+    g_promiscuous = 0;
     printf("%s\n", (g_failures == 0) ? "all tests passed" : "THERE WERE FAILURES");
     return g_failures != 0;
 }

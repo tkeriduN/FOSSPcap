@@ -4,7 +4,8 @@
  *
  *   fuzz_ioctl <seconds> [adapter GUID]
  *
- * With a GUID it also sends random frames on that adapter, as fast as possible.
+ * With a GUID it also sends random frames on that adapter, as fast as possible,
+ * and turns promiscuous mode on and off.
  * Use an adapter without a network behind it.
  *
  * SPDX-License-Identifier: BSD-3-Clause
@@ -133,6 +134,13 @@ plausible_input(uint32_t *rng, DWORD code, uint8_t *in, HANDLE event, int send_s
                                                 : ((uint64_t)next(rng) << 32) | next(rng) | 0x10000000u;
         memcpy(in, &event_req, sizeof(event_req));
         return sizeof(event_req);
+    case FP_IOCTL_SET_PROMISCUOUS:
+        /* Adapters with a network are left alone. */
+        if (!send_slot)
+            return 0;
+        value.value = next(rng) % 3;
+        memcpy(in, &value, sizeof(value));
+        return sizeof(value);
     case FP_IOCTL_SET_LOOPBACK:
         value.value = next(rng) % 3;
         memcpy(in, &value, sizeof(value));
@@ -148,7 +156,7 @@ worker(void *param)
     static const DWORD codes[] = {
         FP_IOCTL_GET_VERSION, FP_IOCTL_LIST_ADAPTERS, FP_IOCTL_BIND, FP_IOCTL_SET_BPF,
         FP_IOCTL_SET_BUFFER, FP_IOCTL_SET_MIN_TO_COPY, FP_IOCTL_SET_EVENT, FP_IOCTL_GET_STATS,
-        FP_IOCTL_SET_LOOPBACK,
+        FP_IOCTL_SET_LOOPBACK, FP_IOCTL_SET_PROMISCUOUS,
     };
     uint32_t rng = g_seed + 0x9e3779b9u * (1u + (uint32_t)(ULONG_PTR)param);
     uint8_t *in = (uint8_t *)malloc(BUFSIZE), *out = (uint8_t *)malloc(BUFSIZE);
