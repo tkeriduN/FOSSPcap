@@ -16,7 +16,7 @@ fp_hwf_init(fp_hwfilter *f)
 static int
 excess(uint32_t card, uint32_t above)
 {
-    return (card & FP_HWF_PROMISCUOUS) != 0 && (above & FP_HWF_PROMISCUOUS) == 0;
+    return (card & FP_HWF_PROMISCUOUS) != 0 && (above & (FP_HWF_PROMISCUOUS | FP_HWF_ALL_LOCAL)) == 0;
 }
 
 void
@@ -32,7 +32,7 @@ uint32_t
 fp_hwf_prepare(fp_hwfilter *f, uint32_t above)
 {
     f->next_above = above;
-    f->next_card = above | ((f->users != 0) ? FP_HWF_PROMISCUOUS : 0);
+    f->next_card = above | ((f->users != 0 && f->active) ? FP_HWF_PROMISCUOUS : 0);
 
     /* Sift if either state of the adapter calls for it and no driver objects. */
     f->sift = f->known && excess(f->card | f->next_card, f->above | f->next_above);

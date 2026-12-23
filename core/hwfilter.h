@@ -22,12 +22,19 @@
 /* NDIS_PACKET_TYPE_PROMISCUOUS */
 #define FP_HWF_PROMISCUOUS 0x20u
 
+/*
+ * NDIS_PACKET_TYPE_ALL_LOCAL: everything that is sent or received. Packets that
+ * this computer sends to others are then looped back, and must get through.
+ */
+#define FP_HWF_ALL_LOCAL 0x80u
+
 typedef struct fp_hwfilter {
     uint32_t above;      /* what the drivers above have set */
     uint32_t card;       /* what the adapter has been told */
     uint32_t next_above; /* the same two, once a change has succeeded */
     uint32_t next_card;
     uint32_t users;      /* captures in promiscuous mode */
+    int      active;     /* they are heeded; not so while the driver is paused */
     int      known;      /* 'above' and 'card' are valid */
     int      sift;       /* packets for others are not to be passed on */
 } fp_hwfilter;
@@ -38,7 +45,7 @@ void fp_hwf_init(fp_hwfilter *f);
 void fp_hwf_learn(fp_hwfilter *f, uint32_t filter);
 
 /*
- * Starts a change to the filter 'above' and the current number of users.
+ * Starts a change to the filter 'above' and the current 'users' and 'active'.
  * Returns what the adapter is to be told.
  */
 uint32_t fp_hwf_prepare(fp_hwfilter *f, uint32_t above);

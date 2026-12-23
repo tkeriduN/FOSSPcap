@@ -9,6 +9,7 @@
 
 #define P      FP_HWF_PROMISCUOUS
 #define NORMAL 0x0bu /* directed, multicast, broadcast */
+#define ALL    (P | FP_HWF_ALL_LOCAL)
 
 static void
 test_simple(void)
@@ -16,7 +17,8 @@ test_simple(void)
     fp_hwfilter f;
 
     fp_hwf_init(&f);
-    CHECK(!f.known && !f.sift && f.users == 0);
+    CHECK(!f.known && !f.sift && f.users == 0 && !f.active);
+    f.active = 1;
 
     /* A capture comes and goes; the drivers above keep their filter. */
     fp_hwf_learn(&f, NORMAL);
@@ -42,6 +44,60 @@ test_simple(void)
     CHECK_EQ(f.card, NORMAL | 4);
 }
 
+/* The adapter gets its own filter back whenever the driver is paused. */
+static void
+test_pause(void)
+{
+    fp_hwfilter f;
+
+    fp_hwf_init(&f);
+    fp_hwf_learn(&f, NORMAL);
+
+    /* A capture that comes while paused is heeded afterwards. */
+    f.users = 1;
+    CHECK_EQ(fp_hwf_prepare(&f, f.above), NORMAL);
+    fp_hwf_commit(&f, 1);
+    CHECK(!f.sift);
+    f.active = 1;
+    CHECK_EQ(fp_hwf_prepare(&f, f.above), NORMAL | P);
+    fp_hwf_commit(&f, 1);
+    CHECK(f.sift);
+
+    f.active = 0;
+    CHECK_EQ(fp_hwf_prepare(&f, f.above), NORMAL);
+    CHECK(f.sift);
+    fp_hwf_commit(&f, 1);
+    CHECK(!f.sift);
+    CHECK_EQ(f.card, NORMAL);
+    CHECK_EQ(f.users, 1);
+
+    /* A driver above sets its filter meanwhile. */
+    CHECK_EQ(fp_hwf_prepare(&f, NORMAL | 4), NORMAL | 4);
+    fp_hwf_commit(&f, 1);
+    f.active = 1;
+    CHECK_EQ(fp_hwf_prepare(&f, f.above), NORMAL | 4 | P);
+}
+
+/* A driver above that also wants what this computer sends to others. */
+static void
+test_all_local(void)
+{
+    fp_hwfilter f;
+
+    fp_hwf_init(&f);
+    f.active = 1;
+    fp_hwf_learn(&f, NORMAL | FP_HWF_ALL_LOCAL);
+    f.users = 1;
+    CHECK_EQ(fp_hwf_prepare(&f, f.above), NORMAL | FP_HWF_ALL_LOCAL | P);
+    CHECK(!f.sift);
+    fp_hwf_commit(&f, 1);
+    CHECK(!f.sift);
+    (void)fp_hwf_prepare(&f, NORMAL);
+    CHECK(!f.sift);
+    fp_hwf_commit(&f, 1);
+    CHECK(f.sift);
+}
+
 static void
 test_driver_above_is_promiscuous(void)
 {
@@ -49,6 +105,7 @@ test_driver_above_is_promiscuous(void)
 
     /* A virtual switch gets everything, whatever captures do. */
     fp_hwf_init(&f);
+    f.active = 1;
     fp_hwf_learn(&f, P);
     f.users = 1;
     CHECK_EQ(fp_hwf_prepare(&f, f.above), P);
@@ -76,6 +133,7 @@ test_failures(void)
 
     /* The adapter does not support it. */
     fp_hwf_init(&f);
+    f.active = 1;
     fp_hwf_learn(&f, NORMAL);
     f.users = 1;
     (void)fp_hwf_prepare(&f, f.above);
@@ -96,6 +154,7 @@ test_failures(void)
 
     /* In doubt, nothing is sifted out. */
     fp_hwf_init(&f);
+    f.active = 1;
     f.users = 1;
     CHECK_EQ(fp_hwf_prepare(&f, NORMAL), NORMAL | P);
     CHECK(!f.sift);
@@ -120,19 +179,22 @@ test_random(void)
 {
     fp_hwfilter f;
     uint32_t card, above, users, want, told;
-    int known, ok, round, i;
+    int known, active, ok, round, i;
 
     for (round = 0; round < 2000; round++) {
         fp_hwf_init(&f);
-        card = above = fp_rnd() & 0x3f;
+        card = above = fp_rnd() & 0xbf;
         users = 0;
         known = 0;
+        active = 0;
         if (fp_rnd_below(4) != 0) {
             fp_hwf_learn(&f, card);
             known = 1;
         }
         for (i = 0; i < 40; i++) {
             want = above;
+            if (fp_rnd_below(4) == 0)
+                f.active = active = !active;
             if (known && fp_rnd_below(2) != 0) {
                 if (users != 0 && fp_rnd_below(2) != 0)
                     users--;
@@ -140,13 +202,13 @@ test_random(void)
                     users++;
                 f.users = users;
             } else {
-                want = fp_rnd() & 0x3f;
+                want = fp_rnd() & 0xbf;
             }
             told = fp_hwf_prepare(&f, want);
-            CHECK_EQ(told, want | (users != 0 ? P : 0));
+            CHECK_EQ(told, want | (users != 0 && active ? P : 0));
 
             /* While it is undecided what the drivers above get, they get all. */
-            if (((above | want) & P) != 0 || !known)
+            if (((above | want) & ALL) != 0 || !known)
                 CHECK(!f.sift);
             /* An excess in either state of the adapter is sifted out. */
             else if (((card | told) & P) != 0)
@@ -163,7 +225,7 @@ test_random(void)
             }
             CHECK_EQ(f.known, known);
             CHECK(!known || (f.card == card && f.above == above));
-            CHECK_EQ(f.sift, known && (card & P) != 0 && (above & P) == 0);
+            CHECK_EQ(f.sift, known && (card & P) != 0 && (above & ALL) == 0);
         }
     }
 }
@@ -191,6 +253,8 @@ int
 main(void)
 {
     test_simple();
+    test_pause();
+    test_all_local();
     test_driver_above_is_promiscuous();
     test_failures();
     test_random();
