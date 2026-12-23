@@ -124,6 +124,7 @@ function Test-Wireshark {
     $null = Wait-Network
     if (-not $process.WaitForExit(30000)) { $process.Kill(); $process.WaitForExit() }
     $ErrorActionPreference = 'Continue'
+    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 # what tshark writes
     $filter = "tcp.flags.syn == 1 && tcp.port == $TargetPort"
     $lines = @(& (Join-Path $WiresharkDir 'tshark.exe') -r $file -Y $filter 2>&1)
     $ErrorActionPreference = 'Stop'
@@ -177,11 +178,16 @@ if ($DisableAdapter) {
 
 if ($Uninstall) {
     Test-Removal 'capture while the driver is uninstalled' {
-        & (Join-Path $PSScriptRoot 'install-dev.ps1') -Uninstall
+        & (Join-Path $PSScriptRoot 'install-dev.ps1') -Uninstall -WiresharkDir $WiresharkDir
     }
     $left = Get-CimInstance Win32_SystemDriver -Filter "Name='fosspcap'"
     $detail = if ($left) { "still $($left.State)" } else { '' }
     Add-Result 'the driver is gone' (-not $left) $detail
+    $leftovers = @(Get-ChildItem $PSScriptRoot -Recurse -Filter *.cer | ForEach-Object {
+        $thumbprint = [Security.Cryptography.X509Certificates.X509Certificate2]::new($_.FullName).Thumbprint
+        Get-ChildItem Cert:\LocalMachine\Root, Cert:\LocalMachine\TrustedPublisher | Where-Object Thumbprint -eq $thumbprint
+    }) + @(Get-ChildItem (Join-Path $WiresharkDir 'fosspcap-files.txt') -ErrorAction SilentlyContinue)
+    Add-Result 'no certificate or Wireshark files are left' ($leftovers.Count -eq 0) "$($leftovers.Count) left"
     Add-Result 'the network works after uninstalling' (Wait-Network) 'no connection'
 }
 

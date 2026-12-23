@@ -47,6 +47,7 @@ $ErrorActionPreference = 'Stop'
 $ComponentId = 'fosspcap_lwf'
 $ServiceName = 'fosspcap'
 $InfName = 'fosspcap.inf'
+$CertificateStores = 'Cert:\LocalMachine\Root', 'Cert:\LocalMachine\TrustedPublisher'
 
 function Assert-Elevated {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -173,6 +174,18 @@ if ($Uninstall) {
         if ($code -ne 0) { Write-Warning "pnputil returned $code for $($package.Driver)." }
     }
 
+    # The certificate of the package that this script belongs to.
+    foreach ($file in @(Get-ChildItem -Path $PSScriptRoot -Recurse -Filter *.cer)) {
+        $thumbprint = [Security.Cryptography.X509Certificates.X509Certificate2]::new($file.FullName).Thumbprint
+        foreach ($store in $CertificateStores) {
+            $path = Join-Path $store $thumbprint
+            if (Test-Path $path) {
+                Remove-Item $path
+                Write-Host "Removed the test certificate from $store"
+            }
+        }
+    }
+
     Write-Report
     return
 }
@@ -193,7 +206,7 @@ $certificate = Get-ChildItem -Path $PackageDir -Recurse -Filter *.cer | Select-O
 if (-not $certificate) { throw "No test certificate (*.cer) found under $PackageDir" }
 
 Write-Host "Trusting test certificate $($certificate.Name) for this machine"
-foreach ($store in 'Cert:\LocalMachine\Root', 'Cert:\LocalMachine\TrustedPublisher') {
+foreach ($store in $CertificateStores) {
     [void](Import-Certificate -FilePath $certificate.FullName -CertStoreLocation $store)
 }
 
