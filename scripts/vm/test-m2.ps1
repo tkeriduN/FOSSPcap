@@ -1,0 +1,163 @@
+<#
+.SYNOPSIS
+    Tests an installed FOSSPcap development build: capture through wpcap.dll and
+    random requests to the driver.
+
+.DESCRIPTION
+    FOR TEST MACHINES ONLY. Run it from the extracted "vm-package-x64" artifact
+    after install-dev.ps1, in an elevated PowerShell. The tests make TCP
+    connections to -TargetHost.
+
+    -DisableAdapter also disables the network adapter during a capture and
+    enables it again. -Uninstall ends by removing the driver during a capture.
+
+    The results are written to -ReportPath, line by line, so that the last test
+    started can be seen after a bug check.
+
+    SPDX-License-Identifier: BSD-3-Clause
+
+.EXAMPLE
+    .\test-m2.ps1 -DisableAdapter -FuzzSeconds 600
+#>
+[CmdletBinding()]
+param(
+    [string]$TargetHost = 'www.msftconnecttest.com',
+    [int]$TargetPort = 80,
+    [int]$FuzzSeconds = 60,
+    [switch]$DisableAdapter,
+    [switch]$Uninstall,
+    [string]$WiresharkDir = (Join-Path $env:ProgramFiles 'Wireshark'),
+    [string]$ReportPath = (Join-Path (Get-Location) 'fosspcap-m2-report.txt')
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$script:Failures = [System.Collections.Generic.List[string]]::new()
+
+function Write-Line {
+    param([string]$Text)
+    Write-Host $Text
+    Add-Content -Path $ReportPath -Value $Text -Encoding UTF8
+}
+
+function Invoke-Test {
+    param([string]$Name, [string]$File, [string[]]$Arguments = @())
+    Write-Line ''
+    Write-Line "== $Name ($(Get-Date -Format T))"
+    # Windows PowerShell turns a line on stderr into an exception under 'Stop'.
+    $ErrorActionPreference = 'Continue'
+    & $File @Arguments 2>&1 | ForEach-Object { Write-Line "  $_" }
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+    Add-Result $Name ($code -eq 0) "exit code $code"
+}
+
+function Add-Result {
+    param([string]$Name, [bool]$Passed, [string]$Detail)
+    if ($Passed) {
+        Write-Line "PASS  $Name"
+    } else {
+        Write-Line "FAIL  $Name ($Detail)"
+        $script:Failures.Add($Name)
+    }
+}
+
+function Wait-Network {
+    # Waits for the network to work (again).
+    $deadline = (Get-Date).AddSeconds(90)
+    while ((Get-Date) -lt $deadline) {
+        $client = [System.Net.Sockets.TcpClient]::new()
+        try {
+            $client.Connect($TargetHost, $TargetPort)
+            return $true
+        } catch {
+            Start-Sleep -Seconds 2
+        } finally {
+            $client.Dispose()
+        }
+    }
+    return $false
+}
+
+function Test-Removal {
+    # Runs $Action while a capture is open; the capture must end with an error.
+    param([string]$Name, [scriptblock]$Action)
+    Write-Line ''
+    Write-Line "== $Name ($(Get-Date -Format T))"
+    $output = [System.IO.Path]::GetTempFileName()
+    $process = Start-Process -FilePath (Join-Path $PSScriptRoot 'x64\fptest.exe') -PassThru -NoNewWindow `
+        -ArgumentList '--until-removed', $TargetHost, $TargetPort -RedirectStandardOutput $output
+    $null = $process.Handle # keeps the exit code available
+    $deadline = (Get-Date).AddSeconds(20)
+    while (-not (Select-String -Path $output -Pattern '^ready' -Quiet) -and (Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 200
+    }
+    $ready = [bool](Select-String -Path $output -Pattern '^ready' -Quiet)
+    & $Action
+    if (-not $process.WaitForExit(60000)) { $process.Kill(); $process.WaitForExit() }
+    Get-Content $output | ForEach-Object { Write-Line "  $_" }
+    Remove-Item $output -ErrorAction SilentlyContinue
+    Add-Result $Name ($ready -and $process.ExitCode -eq 0) "ready: $ready, exit code $($process.ExitCode)"
+}
+
+Set-Content -Path $ReportPath -Value "FOSSPcap M2 report  $(Get-Date -Format s)" -Encoding UTF8
+$os = Get-CimInstance Win32_OperatingSystem
+Write-Line "OS: $($os.Caption) $($os.Version) $($os.OSArchitecture)"
+$service = Get-CimInstance Win32_SystemDriver -Filter "Name='fosspcap'"
+$state = if ($service) { $service.State } else { 'not installed' }
+Add-Result 'the driver is running' ($state -eq 'Running') $state
+if ($state -ne 'Running') { throw 'Install the driver first, with install-dev.ps1.' }
+
+foreach ($arch in 'x64', 'x86') {
+    Invoke-Test "capture, $arch" (Join-Path $PSScriptRoot "$arch\fptest.exe") @($TargetHost, "$TargetPort")
+}
+Invoke-Test 'libpcap findalldevstest' (Join-Path $PSScriptRoot 'x64\findalldevstest.exe')
+
+$dumpcap = Join-Path $WiresharkDir 'dumpcap.exe'
+if (Test-Path $dumpcap) {
+    Invoke-Test 'dumpcap -D' $dumpcap @('-D')
+} else {
+    Write-Line "SKIP  dumpcap (not found in $WiresharkDir)"
+}
+
+Invoke-Test "random requests, $FuzzSeconds s" (Join-Path $PSScriptRoot 'x64\fuzz_ioctl.exe') @("$FuzzSeconds")
+Invoke-Test 'capture after random requests' (Join-Path $PSScriptRoot 'x64\fptest.exe') @($TargetHost, "$TargetPort")
+
+if ($DisableAdapter) {
+    $route = Find-NetRoute -RemoteIPAddress ([System.Net.Dns]::GetHostAddresses($TargetHost) |
+        Where-Object AddressFamily -eq 'InterNetwork' | Select-Object -First 1).IPAddressToString |
+        Select-Object -First 1
+    $adapter = Get-NetAdapter -InterfaceIndex $route.InterfaceIndex
+    try {
+        Test-Removal "capture while $($adapter.Name) is disabled" { Disable-NetAdapter -Name $adapter.Name -Confirm:$false }
+    } finally {
+        Enable-NetAdapter -Name $adapter.Name -Confirm:$false
+    }
+    Add-Result 'the network works after enabling the adapter' (Wait-Network) 'no connection'
+    Invoke-Test 'capture after enabling the adapter' (Join-Path $PSScriptRoot 'x64\fptest.exe') @($TargetHost, "$TargetPort")
+}
+
+if ($Uninstall) {
+    Test-Removal 'capture while the driver is uninstalled' {
+        & (Join-Path $PSScriptRoot 'install-dev.ps1') -Uninstall
+    }
+    $left = Get-CimInstance Win32_SystemDriver -Filter "Name='fosspcap'"
+    $detail = if ($left) { "still $($left.State)" } else { '' }
+    Add-Result 'the driver is gone' (-not $left) $detail
+    Add-Result 'the network works after uninstalling' (Wait-Network) 'no connection'
+}
+
+$dumps = @(Get-ChildItem "$env:SystemRoot\Minidump", "$env:SystemRoot\MEMORY.DMP" -ErrorAction SilentlyContinue)
+Write-Line ''
+Write-Line "Crash dumps on this machine: $($dumps.Count)"
+foreach ($d in $dumps) { Write-Line "  $($d.FullName) $($d.LastWriteTime)" }
+
+Write-Line ''
+if ($script:Failures.Count -eq 0) {
+    Write-Line 'ALL PASSED'
+} else {
+    Write-Line "FAILED: $($script:Failures -join '; ')"
+}
+Write-Host "Report written to $ReportPath"
+exit [int]($script:Failures.Count -ne 0)

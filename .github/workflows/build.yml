@@ -117,11 +117,83 @@ jobs:
           Copy-Item $dll.FullName "$env:RUNNER_TEMP\sdk\"
           .\scripts\ci\check-exports.ps1 -Dll $dll.FullName -List tests\abi\wpcap-required-exports.txt
 
+      # Programs for testing an installed driver, collected with the DLLs in Bin.
+      - name: Build test programs
+        shell: pwsh
+        run: |
+          $programs = 'findalldevstest', 'capturetest', 'filtertest', 'threadsignaltest'
+          cmake --build "$env:RUNNER_TEMP\wpcap" --config Release --target $programs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $lib = Get-ChildItem -Recurse "$env:RUNNER_TEMP\wpcap" -Filter wpcap.lib | Select-Object -First 1
+          cmake -S tests\windows -B "$env:RUNNER_TEMP\tests" -A ${{ matrix.arch }} "-DWPCAP_LIB=$($lib.FullName -replace '\\', '/')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build "$env:RUNNER_TEMP\tests" --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bin = New-Item -ItemType Directory "$env:RUNNER_TEMP\sdk\Bin"
+          Copy-Item "$env:RUNNER_TEMP\sdk\wpcap.dll" $bin
+          Get-ChildItem -Recurse "$env:RUNNER_TEMP\sdk\Lib" -Filter Packet.dll | Copy-Item -Destination $bin
+          foreach ($name in $programs + 'fptest' + 'fuzz_ioctl') {
+            $exe = Get-ChildItem -Recurse "$env:RUNNER_TEMP\wpcap", "$env:RUNNER_TEMP\tests" -Filter "$name.exe" |
+              Select-Object -First 1
+            if (-not $exe) { throw "$name.exe was not built" }
+            Copy-Item $exe.FullName $bin
+          }
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: usermode-${{ matrix.arch }}
           path: ${{ runner.temp }}/sdk
           if-no-files-found: error
+
+  # Everything needed to test on a machine: driver, DLLs, programs and scripts.
+  vm-package:
+    name: VM package x64
+    needs: [driver, usermode]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/in
+      - name: Collect files
+        run: |
+          in="$RUNNER_TEMP/in"; out="$RUNNER_TEMP/vm-package"
+          mkdir "$out"
+          cp -r "$in/driver-x64-Release" "$out/driver"
+          cp -r "$in/usermode-x64/Bin" "$out/x64"
+          cp -r "$in/usermode-Win32/Bin" "$out/x86"
+          cp scripts/vm/* LICENSE "$out"
+          find "$out" -type f | sort
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vm-package-x64
+          path: ${{ runner.temp }}/vm-package
+          if-no-files-found: error
+
+  # The hosted runner is a throwaway VM that is started with test signing on, so
+  # the driver can be loaded there. A bug check shows up as a lost runner.
+  driver-test:
+    name: load and test the driver
+    needs: vm-package
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vm-package-x64
+          path: vm-package
+      - name: Install
+        shell: pwsh
+        run: .\vm-package\install-dev.ps1 -PackageDir vm-package
+      - name: Test and uninstall
+        shell: pwsh
+        run: .\vm-package\test-m2.ps1 -FuzzSeconds 60 -Uninstall
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: driver-test-report
+          path: fosspcap-*.txt
+          if-no-files-found: warn
 
   host-tests:
     name: host tests (${{ matrix.cc }})
