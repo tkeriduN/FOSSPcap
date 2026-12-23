@@ -193,6 +193,28 @@ print_ids(const seen *s)
     }
 }
 
+/*
+ * Whether a packet was captured twice. The same packet sent again comes at
+ * least a retransmission time-out later, and a second server behind the same
+ * address, which some content networks have, picks another sequence number.
+ */
+static int
+has_duplicate(const seen *s)
+{
+    int n = min(s->syn + s->synack, MAX_IDS), i, j;
+
+    for (i = 0; i < n; i++) {
+        for (j = i + 1; j < n; j++) {
+            const packet_id *a = &s->ids[i], *b = &s->ids[j];
+            long long us = ((long long)b->time.tv_sec - a->time.tv_sec) * 1000000 + b->time.tv_usec - a->time.tv_usec;
+
+            if (a->kind == b->kind && a->seq == b->seq && a->ack == b->ack && us < 50000)
+                return 1;
+        }
+    }
+    return 0;
+}
+
 static void
 on_packet(u_char *user, const struct pcap_pkthdr *h, const u_char *data)
 {
@@ -263,49 +285,43 @@ test_handshake(void)
     struct pcap_stat stats;
     ULONGLONG end;
     SOCKET s;
-    int attempt, i, ok = 0;
+    int i, ok = 1;
 
-    /* A retransmission also shows up as a second SYN, hence the attempts. */
-    for (attempt = 0; attempt < 3 && !ok; attempt++) {
-        memset(result, 0, sizeof(result));
-        s = bound_socket(&result[0].port);
-        sprintf_s(filters[0], sizeof(filters[0]), "tcp port %u", result[0].port);
-        sprintf_s(filters[1], sizeof(filters[1]), "ether proto 0x1234");
-        /* Loops, which the driver's validator does not allow. */
-        sprintf_s(filters[2], sizeof(filters[2]), "ip protochain 6 and tcp port %u", result[0].port);
-        for (i = 0; i < CAPTURES; i++) {
-            result[i].port = result[0].port;
-            p[i] = open_capture((i == 3) ? NULL : filters[i], 200, 0);
-        }
-        connect_and_close(s);
-
-        end = GetTickCount64() + 3000;
-        while (GetTickCount64() < end) {
-            for (i = 0; i < CAPTURES; i++) {
-                if (pcap_dispatch(p[i], -1, on_packet, (u_char *)&result[i]) < 0)
-                    die("pcap_dispatch", pcap_geterr(p[i]));
-            }
-        }
-
-        ok = 1;
-        for (i = 0; i < CAPTURES; i++) {
-            printf("      %-26s SYN %d, SYN-ACK %d, packets %d\n", names[i], result[i].syn,
-                   result[i].synack, result[i].total);
-            if (i == 1)
-                ok = ok && result[i].total == 0;
-            else
-                ok = ok && result[i].syn == 1 && result[i].synack == 1;
-        }
-        print_ids(&result[0]);
-        if (attempt == 0) {
-            check(pcap_datalink(p[3]) == DLT_EN10MB, "the link type is Ethernet");
-            check(pcap_stats(p[3], &stats) == 0 && stats.ps_recv >= (u_int)result[3].total,
-                  "statistics cover the packets delivered");
-            printf("      received %u, dropped %u\n", stats.ps_recv, stats.ps_drop);
-        }
-        for (i = 0; i < CAPTURES; i++)
-            pcap_close(p[i]);
+    memset(result, 0, sizeof(result));
+    s = bound_socket(&result[0].port);
+    sprintf_s(filters[0], sizeof(filters[0]), "tcp port %u", result[0].port);
+    sprintf_s(filters[1], sizeof(filters[1]), "ether proto 0x1234");
+    /* Loops, which the driver's validator does not allow. */
+    sprintf_s(filters[2], sizeof(filters[2]), "ip protochain 6 and tcp port %u", result[0].port);
+    for (i = 0; i < CAPTURES; i++) {
+        result[i].port = result[0].port;
+        p[i] = open_capture((i == 3) ? NULL : filters[i], 200, 0);
     }
+    connect_and_close(s);
+
+    end = GetTickCount64() + 3000;
+    while (GetTickCount64() < end) {
+        for (i = 0; i < CAPTURES; i++) {
+            if (pcap_dispatch(p[i], -1, on_packet, (u_char *)&result[i]) < 0)
+                die("pcap_dispatch", pcap_geterr(p[i]));
+        }
+    }
+
+    for (i = 0; i < CAPTURES; i++) {
+        printf("      %-26s SYN %d, SYN-ACK %d, packets %d\n", names[i], result[i].syn,
+               result[i].synack, result[i].total);
+        if (i == 1)
+            ok = ok && result[i].total == 0;
+        else
+            ok = ok && result[i].syn >= 1 && result[i].synack >= 1 && !has_duplicate(&result[i]);
+    }
+    print_ids(&result[0]);
+    check(pcap_datalink(p[3]) == DLT_EN10MB, "the link type is Ethernet");
+    check(pcap_stats(p[3], &stats) == 0 && stats.ps_recv >= (u_int)result[3].total,
+          "statistics cover the packets delivered");
+    printf("      received %u, dropped %u\n", stats.ps_recv, stats.ps_drop);
+    for (i = 0; i < CAPTURES; i++)
+        pcap_close(p[i]);
     sprintf_s(text, sizeof(text), "a TCP handshake is captured once by each of %d captures", CAPTURES);
     check(ok, text);
 }

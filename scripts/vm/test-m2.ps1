@@ -158,6 +158,12 @@ if (Test-Path $dumpcap) {
 Invoke-Test "random requests, $FuzzSeconds s" (Join-Path $PSScriptRoot 'x64\fuzz_ioctl.exe') @("$FuzzSeconds")
 Invoke-Test 'capture after random requests' (Join-Path $PSScriptRoot 'x64\fptest.exe') @($TargetHost, "$TargetPort")
 
+Write-Line ''
+Write-Line '== Driver Verifier'
+$ErrorActionPreference = 'Continue'
+verifier.exe /query 2>&1 | Where-Object { $_ -match '\[X\] 0x|MODULE|:\s+\(?\s*[1-9]|No drivers' } | ForEach-Object { Write-Line "  $_" }
+$ErrorActionPreference = 'Stop'
+
 if ($DisableAdapter) {
     $adapter = Get-TargetAdapter
     try {
