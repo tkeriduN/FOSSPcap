@@ -434,6 +434,7 @@ test_no_such_device(void)
 
 static MIB_IF_ROW2 g_row;
 static struct in_addr g_next_hop;
+static u_char g_next_hop_mac[6]; /* once test_arp() has found it */
 
 /* The link-layer address, the MTU and the next hop towards the target. */
 static void
@@ -523,8 +524,10 @@ on_arp(u_char *user, const struct pcap_pkthdr *h, const u_char *data)
         return;
     if (h->len == 60 && data[21] == 1 && data[59] == a->marker && memcmp(data + 50, "FOSSPcap", 8) == 0)
         a->requests++;
-    if (data[21] == 2 && memcmp(data + 28, &g_next_hop, 4) == 0 && memcmp(data, g_row.PhysicalAddress, 6) == 0)
+    if (data[21] == 2 && memcmp(data + 28, &g_next_hop, 4) == 0 && memcmp(data, g_row.PhysicalAddress, 6) == 0) {
+        memcpy(g_next_hop_mac, data + 22, 6);
         a->replies++;
+    }
 }
 
 /* Asks the next hop for its address, and expects an answer from the network. */
@@ -559,6 +562,72 @@ test_arp(void)
     check(a.requests == 1 && b.requests == 1, "both the sender and another capture see the request once");
     pcap_close(sender);
     pcap_close(other);
+}
+
+static u_int
+sum16(const u_char *p, u_int len, u_int sum)
+{
+    u_int i;
+
+    for (i = 0; i + 1 < len; i += 2)
+        sum += get16(p + i);
+    return sum;
+}
+
+static void
+put_checksum(u_char *p, u_int sum)
+{
+    while (sum >> 16 != 0)
+        sum = (sum & 0xffff) + (sum >> 16);
+    sum = ~sum;
+    p[0] = (u_char)(sum >> 8);
+    p[1] = (u_char)sum;
+}
+
+/* What a SYN scan does: a hand-made SYN, and the answer from the target. */
+static void
+test_raw_syn(void)
+{
+    static const u_char ip_head[10] = {0x45, 0, 0, 44, 0x46, 0x50, 0, 0, 64, IPPROTO_TCP};
+    u_char frame[60] = {0}, *ip = frame + 14, *tcp = ip + 20;
+    char filter[64];
+    seen result = {0};
+    ULONGLONG end;
+    pcap_t *p;
+    int rc;
+
+    result.port = (u_short)(20000 + GetTickCount64() % 20000);
+    memcpy(frame, g_next_hop_mac, 6);
+    memcpy(frame + 6, g_row.PhysicalAddress, 6);
+    frame[12] = 0x08;
+    memcpy(ip, ip_head, sizeof(ip_head));
+    memcpy(ip + 12, &g_local, 4);
+    memcpy(ip + 16, &g_target.sin_addr, 4);
+    put_checksum(ip + 10, sum16(ip, 20, 0));
+    tcp[0] = (u_char)(result.port >> 8);
+    tcp[1] = (u_char)result.port;
+    memcpy(tcp + 2, &g_target.sin_port, 2);
+    memcpy(tcp + 4, "FOSS", 4);
+    tcp[12] = 6 << 4;
+    tcp[13] = 0x02;
+    tcp[14] = 4; /* window 1024 */
+    tcp[20] = 2; /* option: segment size 1460 */
+    tcp[21] = 4;
+    tcp[22] = 1460 >> 8;
+    tcp[23] = 1460 & 0xff;
+    put_checksum(tcp + 16, sum16(tcp, 24, sum16(ip + 12, 8, IPPROTO_TCP + 24)));
+
+    sprintf_s(filter, sizeof(filter), "tcp port %u", result.port);
+    p = open_capture(filter, 200, 1);
+    rc = pcap_sendpacket(p, frame, sizeof(frame));
+    end = GetTickCount64() + 5000;
+    while (rc == 0 && result.synack == 0 && GetTickCount64() < end) {
+        if (pcap_dispatch(p, -1, on_packet, (u_char *)&result) < 0)
+            die("pcap_dispatch", pcap_geterr(p));
+    }
+    print_ids(&result);
+    check(rc == 0 && result.syn == 1 && result.synack >= 1, "a hand-made TCP SYN is answered by the target");
+    pcap_close(p);
 }
 
 static void
@@ -808,6 +877,7 @@ main(int argc, char **argv)
     test_promiscuous();
     test_no_such_device();
     test_arp();
+    test_raw_syn();
     test_send_sizes();
     test_send_queue();
     test_send_many();
