@@ -1,11 +1,12 @@
 /*
- * End-to-end test of an installed driver, through wpcap.dll only.
+ * End-to-end test of an installed driver, through wpcap.dll.
  *
  *   fptest <host> <port>                 run the tests
- *   fptest --until-removed <host> <port> capture until the adapter goes away
+ *   fptest --until-removed <host> <port> capture and send until the adapter goes away
  *
  * The tests open TCP connections to <host>:<port> and check that the handshake
- * is captured on the adapter that leads there.
+ * is captured on the adapter that leads there. They also send an ARP request to
+ * the next hop, and frames with an experimental EtherType to an invented address.
  *
  * SPDX-License-Identifier: BSD-3-Clause
  * Copyright (c) 2026, Isak Adamssvärd and the FOSSPcap contributors
@@ -13,8 +14,11 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <iphlpapi.h>
 
 #include <pcap/pcap.h>
+
+#include "Packet32.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -422,13 +426,343 @@ test_no_such_device(void)
     pcap_close(p);
 }
 
+/* ---- Sending ---- */
+
+/* What the test frames carry: an EtherType reserved for local experiments. */
+#define TEST_TYPE   0x88b5u
+#define TEST_FILTER "ether proto 0x88b5"
+
+static MIB_IF_ROW2 g_row;
+static struct in_addr g_next_hop;
+
+/* The link-layer address, the MTU and the next hop towards the target. */
+static void
+find_route(void)
+{
+    MIB_IPFORWARD_ROW2 route;
+    SOCKADDR_INET to, from;
+
+    memset(&to, 0, sizeof(to));
+    to.Ipv4 = g_target;
+    if (GetBestRoute2(NULL, 0, NULL, &to, 0, &route, &from) != NO_ERROR)
+        die("GetBestRoute2", "failed");
+    memset(&g_row, 0, sizeof(g_row));
+    g_row.InterfaceLuid = route.InterfaceLuid;
+    if (GetIfEntry2(&g_row) != NO_ERROR || g_row.PhysicalAddressLength != 6)
+        die("GetIfEntry2", "no Ethernet address");
+    g_next_hop = route.NextHop.Ipv4.sin_addr;
+    if (g_next_hop.s_addr == 0)
+        g_next_hop = g_target.sin_addr;
+}
+
+/* To an invented address, so that no other computer cares. */
+static void
+test_frame(u_char *frame, u_int len, u_int number)
+{
+    static const u_char to[6] = {0x02, 0x46, 0x50, 0x00, 0x00, 0x01};
+    u_int i;
+
+    for (i = 0; i < len; i++)
+        frame[i] = (u_char)(number + i);
+    memcpy(frame, to, 6);
+    memcpy(frame + 6, g_row.PhysicalAddress, 6);
+    frame[12] = TEST_TYPE >> 8;
+    frame[13] = TEST_TYPE & 0xff;
+}
+
+typedef struct frames {
+    int            count;
+    int            damaged;
+    u_int          bytes;
+    u_int          number; /* of the next frame */
+    struct timeval first, last;
+} frames;
+
+static void
+on_frame(u_char *user, const struct pcap_pkthdr *h, const u_char *data)
+{
+    static u_char want[65536];
+    frames *f = (frames *)user;
+
+    test_frame(want, h->len, f->number++);
+    if (h->caplen != h->len || memcmp(want, data, h->len) != 0)
+        f->damaged++;
+    if (f->count == 0)
+        f->first = h->ts;
+    f->last = h->ts;
+    f->count++;
+    f->bytes += h->len;
+}
+
+/* Reads until the capture has been silent for a moment. */
+static void
+drain(pcap_t *p, pcap_handler handler, void *user)
+{
+    int rc, silent = 0;
+
+    while (silent < 3) {
+        rc = pcap_dispatch(p, -1, handler, (u_char *)user);
+        if (rc < 0)
+            die("pcap_dispatch", pcap_geterr(p));
+        silent = (rc == 0) ? silent + 1 : 0;
+    }
+}
+
+typedef struct arp_seen {
+    u_char marker;
+    int    requests;
+    int    replies;
+} arp_seen;
+
+static void
+on_arp(u_char *user, const struct pcap_pkthdr *h, const u_char *data)
+{
+    arp_seen *a = (arp_seen *)user;
+
+    if (h->caplen < 42)
+        return;
+    if (h->len == 60 && data[21] == 1 && data[59] == a->marker && memcmp(data + 50, "FOSSPcap", 8) == 0)
+        a->requests++;
+    if (data[21] == 2 && memcmp(data + 28, &g_next_hop, 4) == 0 && memcmp(data, g_row.PhysicalAddress, 6) == 0)
+        a->replies++;
+}
+
+/* Asks the next hop for its address, and expects an answer from the network. */
+static void
+test_arp(void)
+{
+    static const u_char head[22] = {
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0x08, 0x06, 0, 1, 0x08, 0, 6, 4, 0, 1,
+    };
+    pcap_t *sender = open_capture("arp", 200, 1), *other = open_capture("arp", 200, 1);
+    arp_seen a = {0}, b = {0};
+    u_char frame[60] = {0};
+    char text[INET_ADDRSTRLEN];
+    int rc;
+
+    memcpy(frame, head, sizeof(head));
+    memcpy(frame + 6, g_row.PhysicalAddress, 6);
+    memcpy(frame + 22, g_row.PhysicalAddress, 6);
+    memcpy(frame + 28, &g_local, 4);
+    memcpy(frame + 38, &g_next_hop, 4);
+    memcpy(frame + 50, "FOSSPcap", 8);
+    a.marker = b.marker = frame[59] = (u_char)(GetTickCount64() >> 4);
+
+    rc = pcap_sendpacket(sender, frame, sizeof(frame));
+    if (rc != 0)
+        printf("      %s\n", pcap_geterr(sender));
+    drain(sender, on_arp, &a);
+    drain(other, on_arp, &b);
+    printf("      who has %s: seen %d and %d times, %d and %d replies\n",
+           inet_ntop(AF_INET, &g_next_hop, text, sizeof(text)), a.requests, b.requests, a.replies, b.replies);
+    check(rc == 0 && a.replies >= 1 && b.replies >= 1, "an ARP request that was sent is answered");
+    check(a.requests == 1 && b.requests == 1, "both the sender and another capture see the request once");
+    pcap_close(sender);
+    pcap_close(other);
+}
+
+static void
+test_send_sizes(void)
+{
+    pcap_t *p = open_capture(TEST_FILTER, 200, 0);
+    u_int max = 14 + g_row.Mtu, sizes[6], i;
+    u_char *frame = (u_char *)malloc(max + 1);
+    frames seen_frames = {0};
+    int ok = 1;
+
+    if (frame == NULL)
+        die("malloc", "failed");
+    sizes[0] = 14;
+    sizes[1] = 15;
+    sizes[2] = 60;
+    sizes[3] = 61;
+    sizes[4] = max - 1;
+    sizes[5] = max;
+    for (i = 0; i < 6; i++) {
+        test_frame(frame, sizes[i], i);
+        if (pcap_sendpacket(p, frame, (int)sizes[i]) != 0) {
+            printf("      %u bytes: %s\n", sizes[i], pcap_geterr(p));
+            ok = 0;
+        }
+    }
+    test_frame(frame, max + 1, 0);
+    check(pcap_sendpacket(p, frame, 13) != 0 && pcap_sendpacket(p, frame, 0) != 0,
+          "a frame without a complete header is refused");
+    check(pcap_sendpacket(p, frame, (int)max + 1) != 0, "a frame longer than the MTU allows is refused");
+    printf("      %s\n", pcap_geterr(p));
+    drain(p, on_frame, &seen_frames);
+    check(ok && seen_frames.count == 6 && seen_frames.damaged == 0,
+          "frames from 14 bytes to the maximum are sent unchanged");
+    free(frame);
+    pcap_close(p);
+}
+
+static void
+test_send_queue(void)
+{
+    enum { COUNT = 6, GAP = 40000 };
+    pcap_t *sender = open_capture("ether proto 0x1234", 200, 0), *other = open_capture(TEST_FILTER, 200, 0);
+    pcap_send_queue *queue = pcap_sendqueue_alloc(65536);
+    struct pcap_pkthdr h;
+    frames seen_frames = {0};
+    u_char frame[256];
+    u_int sent, i, before_last;
+    long us;
+
+    if (queue == NULL)
+        die("pcap_sendqueue_alloc", "failed");
+    memset(&h, 0, sizeof(h));
+    for (i = 0; i < COUNT; i++) {
+        /* Over the turn of a second, and lengths that leave the next one unaligned. */
+        h.ts.tv_sec = (i < 3) ? 1000 : 1001;
+        h.ts.tv_usec = (long)((i < 3) ? 1000000 - (3 - i) * GAP : (i - 3) * GAP);
+        h.caplen = h.len = 61 + 2 * i;
+        test_frame(frame, h.caplen, i);
+        if (pcap_sendqueue_queue(queue, &h, frame) != 0)
+            die("pcap_sendqueue_queue", "failed");
+    }
+
+    sent = pcap_sendqueue_transmit(sender, queue, 1);
+    drain(other, on_frame, &seen_frames);
+    us = (seen_frames.last.tv_sec - seen_frames.first.tv_sec) * 1000000 + seen_frames.last.tv_usec - seen_frames.first.tv_usec;
+    printf("      %u of %u bytes, %d frames in %ld us\n", sent, queue->len, seen_frames.count, us);
+    check(sent == queue->len && seen_frames.count == COUNT && seen_frames.damaged == 0, "a send queue is sent");
+    check(us >= (COUNT - 1) * GAP - 5000 && us < (COUNT - 1) * GAP + 100000, "a send queue keeps the time between frames");
+
+    /* Cut in the last frame: what precedes it is sent, and that is reported. */
+    before_last = queue->len - (16 + 61 + 2 * (COUNT - 1));
+    queue->len -= 1;
+    memset(&seen_frames, 0, sizeof(seen_frames));
+    sent = pcap_sendqueue_transmit(sender, queue, 0);
+    drain(other, on_frame, &seen_frames);
+    printf("      %u of %u bytes, %d frames\n", sent, queue->len, seen_frames.count);
+    check(sent == before_last && seen_frames.count == COUNT - 1, "a damaged send queue is sent up to the damage");
+    pcap_sendqueue_destroy(queue);
+    pcap_close(sender);
+    pcap_close(other);
+}
+
+/* Faster than the adapter can send: the driver has to slow the program down. */
+static void
+test_send_many(void)
+{
+    enum { COUNT = 5000 };
+    pcap_t *sender = open_capture("ether proto 0x1234", 200, 0), *other = open_capture(TEST_FILTER, 200, 0);
+    frames seen_frames = {0};
+    ULONGLONG start = GetTickCount64();
+    u_char frame[60];
+    int i, errors = 0;
+
+    for (i = 0; i < COUNT; i++) {
+        test_frame(frame, sizeof(frame), (u_int)i);
+        if (pcap_sendpacket(sender, frame, sizeof(frame)) != 0 && errors++ == 0)
+            printf("      frame %d: %s\n", i, pcap_geterr(sender));
+    }
+    printf("      %d frames in %llu ms, %d errors\n", COUNT, GetTickCount64() - start, errors);
+    drain(other, on_frame, &seen_frames);
+    printf("      %d captured, %d damaged or out of order\n", seen_frames.count, seen_frames.damaged);
+    check(errors == 0 && seen_frames.count == COUNT && seen_frames.damaged == 0, "many frames in a row are all sent");
+    pcap_close(sender);
+    pcap_close(other);
+}
+
+/* Not reachable through this build of wpcap.dll, so Packet.dll is used directly. */
+static void
+test_loopback(void)
+{
+    HMODULE dll = GetModuleHandleW(L"Packet.dll");
+    LPADAPTER(*open_adapter)(PCHAR);
+    VOID(*close_adapter)(LPADAPTER);
+    BOOLEAN(*set_loopback)(LPADAPTER, UINT);
+    BOOLEAN(*set_buff)(LPADAPTER, int);
+    BOOLEAN(*set_bpf)(LPADAPTER, struct bpf_program *);
+    BOOLEAN(*set_writes)(LPADAPTER, int);
+    BOOLEAN(*send_packet)(LPADAPTER, LPPACKET, BOOLEAN);
+    BOOLEAN(*get_stats)(LPADAPTER, struct bpf_stat *);
+    pcap_t *other = open_capture(TEST_FILTER, 200, 0);
+    struct bpf_program program;
+    struct bpf_stat off, on;
+    frames seen_frames = {0};
+    LPADAPTER adapter;
+    PACKET packet;
+    u_char frame[60];
+    int ok;
+
+    if (dll == NULL)
+        die("Packet.dll", "not loaded");
+    *(FARPROC *)&open_adapter = GetProcAddress(dll, "PacketOpenAdapter");
+    *(FARPROC *)&close_adapter = GetProcAddress(dll, "PacketCloseAdapter");
+    *(FARPROC *)&set_loopback = GetProcAddress(dll, "PacketSetLoopbackBehavior");
+    *(FARPROC *)&set_buff = GetProcAddress(dll, "PacketSetBuff");
+    *(FARPROC *)&set_bpf = GetProcAddress(dll, "PacketSetBpf");
+    *(FARPROC *)&set_writes = GetProcAddress(dll, "PacketSetNumWrites");
+    *(FARPROC *)&send_packet = GetProcAddress(dll, "PacketSendPacket");
+    *(FARPROC *)&get_stats = GetProcAddress(dll, "PacketGetStatsEx");
+    adapter = open_adapter(g_device);
+    if (adapter == NULL)
+        die("PacketOpenAdapter", "failed");
+    if (pcap_compile(other, &program, TEST_FILTER, 1, PCAP_NETMASK_UNKNOWN) != 0)
+        die("pcap_compile", pcap_geterr(other));
+
+    memset(&packet, 0, sizeof(packet));
+    packet.Buffer = frame;
+    packet.Length = sizeof(frame);
+    memset(&off, 0, sizeof(off));
+    memset(&on, 0, sizeof(on));
+    ok = set_buff(adapter, 65536) && set_bpf(adapter, &program);
+    test_frame(frame, sizeof(frame), 0);
+    ok = ok && set_loopback(adapter, NPF_DISABLE_LOOPBACK) && send_packet(adapter, &packet, TRUE) && get_stats(adapter, &off);
+    test_frame(frame, sizeof(frame), 1);
+    ok = ok && set_loopback(adapter, NPF_ENABLE_LOOPBACK) && send_packet(adapter, &packet, TRUE) && get_stats(adapter, &on);
+    drain(other, on_frame, &seen_frames);
+    printf("      the sender captured %u, then %u; another capture %d\n", off.bs_capt, on.bs_capt, seen_frames.count);
+    check(ok && off.bs_capt == 0 && on.bs_capt == 1 && seen_frames.count == 2 && seen_frames.damaged == 0,
+          "loopback can be turned off for the sender alone");
+
+    ok = set_writes(adapter, 3) && send_packet(adapter, &packet, TRUE) && get_stats(adapter, &on);
+    check(ok && on.bs_capt == 4, "a frame can be sent several times with one call");
+
+    pcap_freecode(&program);
+    close_adapter(adapter);
+    pcap_close(other);
+}
+
+/* Sends until it keeps failing, which it does when the adapter goes away. */
+static DWORD WINAPI
+send_thread(void *param)
+{
+    pcap_t *p = (pcap_t *)param;
+    u_char frame[60];
+    DWORD sent = 0;
+    int failed = 0;
+
+    test_frame(frame, sizeof(frame), 0);
+    while (failed < 50) {
+        if (pcap_sendpacket(p, frame, sizeof(frame)) == 0) {
+            failed = 0;
+            /* Always something in progress, without flooding the network. */
+            if (++sent % 16 == 0)
+                Sleep(1);
+        } else {
+            failed++;
+            Sleep(10);
+        }
+    }
+    return sent;
+}
+
 static int
 until_removed(void)
 {
     seen result = {0};
-    pcap_t *p = open_capture(NULL, 200, 0);
+    pcap_t *p = open_capture(NULL, 200, 0), *sender = open_capture("ether proto 0x1234", 200, 0);
+    HANDLE thread = CreateThread(NULL, 0, send_thread, sender, 0, NULL);
     ULONGLONG end = GetTickCount64() + 120000;
+    DWORD sent = 0, waited;
     int rc = 0;
+
+    if (thread == NULL)
+        die("CreateThread", "failed");
 
     printf("ready\n");
     fflush(stdout);
@@ -436,6 +770,14 @@ until_removed(void)
         rc = pcap_dispatch(p, -1, on_packet, (u_char *)&result);
     printf("      %d packets, then: %s\n", result.total, (rc < 0) ? pcap_geterr(p) : "no error");
     check(rc == PCAP_ERROR, "a capture ends with an error when the adapter goes away");
+    waited = WaitForSingleObject(thread, 10000);
+    GetExitCodeThread(thread, &sent);
+    printf("      %lu frames sent\n", (waited == WAIT_OBJECT_0) ? sent : 0);
+    check(waited == WAIT_OBJECT_0 && sent > 0, "sending ends with an error when the adapter goes away");
+    if (waited != WAIT_OBJECT_0)
+        exit(1); /* the handle is still in use */
+    CloseHandle(thread);
+    pcap_close(sender);
     pcap_close(p);
     return g_failures != 0;
 }
@@ -455,6 +797,7 @@ main(int argc, char **argv)
     printf("      %s, %u-bit process\n", pcap_lib_version(), (unsigned)(sizeof(void *) * 8));
     resolve(argv[argc - 2], argv[argc - 1]);
     find_device();
+    find_route();
     if (removal)
         return until_removed();
 
@@ -464,6 +807,11 @@ main(int argc, char **argv)
     test_breakloop();
     test_promiscuous();
     test_no_such_device();
+    test_arp();
+    test_send_sizes();
+    test_send_queue();
+    test_send_many();
+    test_loopback();
     printf("%s\n", (g_failures == 0) ? "all tests passed" : "THERE WERE FAILURES");
     return g_failures != 0;
 }

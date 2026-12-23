@@ -17,10 +17,12 @@ get_filename_component(_root "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 
 add_executable(fptest fptest.c)
 target_include_directories(fptest SYSTEM PRIVATE "${_root}/wpcap/libpcap")
-target_link_libraries(fptest PRIVATE "${WPCAP_LIB}" ws2_32)
+target_include_directories(fptest PRIVATE "${_root}/include")
+target_link_libraries(fptest PRIVATE "${WPCAP_LIB}" iphlpapi ws2_32)
 
 add_executable(fuzz_ioctl fuzz_ioctl.c)
 target_include_directories(fuzz_ioctl PRIVATE "${_root}/include" "${_root}/core")
+target_link_libraries(fuzz_ioctl PRIVATE ole32)
 
 foreach(_target fptest fuzz_ioctl)
     target_compile_options(${_target} PRIVATE /W4 /WX /utf-8)

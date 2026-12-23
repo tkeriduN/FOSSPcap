@@ -1,12 +1,16 @@
 <#
 .SYNOPSIS
-    Tests an installed FOSSPcap development build: capture through wpcap.dll and
-    random requests to the driver.
+    Tests an installed FOSSPcap development build: capturing and sending through
+    wpcap.dll and random requests to the driver.
 
 .DESCRIPTION
     FOR TEST MACHINES ONLY. Run it from the extracted "vm-package-x64" artifact
     after install-dev.ps1, in an elevated PowerShell. The tests make TCP
     connections to -TargetHost.
+
+    The tests also send an ARP request to the next hop and a few thousand small
+    frames to an invented address. Random frames are only sent if -SendAdapter
+    names an adapter for them; use one that leads to no network.
 
     -DisableAdapter also disables the network adapter during a capture and
     enables it again. -Uninstall ends by removing the driver during a capture.
@@ -24,6 +28,7 @@ param(
     [string]$TargetHost = 'www.msftconnecttest.com',
     [int]$TargetPort = 80,
     [int]$FuzzSeconds = 60,
+    [string]$SendAdapter,
     [switch]$DisableAdapter,
     [switch]$Uninstall,
     [string]$WiresharkDir = (Join-Path $env:ProgramFiles 'Wireshark'),
@@ -175,7 +180,13 @@ if (Test-Path $dumpcap) {
     Write-Line "SKIP  dumpcap (not found in $WiresharkDir)"
 }
 
-Invoke-Test "random requests, $FuzzSeconds s" (Join-Path $PSScriptRoot 'x64\fuzz_ioctl.exe') @("$FuzzSeconds")
+$fuzz = @("$FuzzSeconds")
+if ($SendAdapter) {
+    $fuzz += (Get-NetAdapter -Name $SendAdapter).InterfaceGuid
+} else {
+    Write-Line 'SKIP  random frames (no -SendAdapter)'
+}
+Invoke-Test "random requests, $FuzzSeconds s" (Join-Path $PSScriptRoot 'x64\fuzz_ioctl.exe') $fuzz
 Invoke-Test 'capture after random requests' (Join-Path $PSScriptRoot 'x64\fptest.exe') @($TargetHost, "$TargetPort")
 
 Write-Line ''
@@ -187,7 +198,7 @@ $ErrorActionPreference = 'Stop'
 if ($DisableAdapter) {
     $adapter = Get-TargetAdapter
     try {
-        Test-Removal "capture while $($adapter.Name) is disabled" { Disable-NetAdapter -Name $adapter.Name -Confirm:$false }
+        Test-Removal "capture and send while $($adapter.Name) is disabled" { Disable-NetAdapter -Name $adapter.Name -Confirm:$false }
     } finally {
         Enable-NetAdapter -Name $adapter.Name -Confirm:$false
     }
@@ -196,7 +207,7 @@ if ($DisableAdapter) {
 }
 
 if ($Uninstall) {
-    Test-Removal 'capture while the driver is uninstalled' {
+    Test-Removal 'capture and send while the driver is uninstalled' {
         & (Join-Path $PSScriptRoot 'install-dev.ps1') -Uninstall -WiresharkDir $WiresharkDir
     }
     $left = Get-CimInstance Win32_SystemDriver -Filter "Name='fosspcap'"

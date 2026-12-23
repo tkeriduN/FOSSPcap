@@ -2,12 +2,16 @@
  * Sends random requests to the driver's control device from several threads.
  * What it tests is that the system survives; run it under Driver Verifier.
  *
- *   fuzz_ioctl <seconds> [seed]
+ *   fuzz_ioctl <seconds> [adapter GUID]
+ *
+ * With a GUID it also sends random frames on that adapter, as fast as possible.
+ * Use an adapter without a network behind it.
  *
  * SPDX-License-Identifier: BSD-3-Clause
  * Copyright (c) 2026, Isak Adamssvärd and the FOSSPcap contributors
  */
 #include <windows.h>
+#include <objbase.h>
 
 #include <stdint.h>
 #include <stdio.h>
@@ -18,6 +22,7 @@
 
 #define THREADS 4
 #define SLOTS   8
+#define SEND_SLOTS 3 /* the first ones, which are only bound to the adapter for sending */
 #define BUFSIZE 0x40000u
 #define MAX_ADAPTERS 16
 
@@ -29,9 +34,11 @@ static struct {
 
 static fp_adapter_info g_adapters[MAX_ADAPTERS];
 static uint32_t g_adapter_count;
+static uint8_t g_send_guid[16];
+static int g_sending;
 static ULONGLONG g_end;
 static uint32_t g_seed;
-static volatile LONG64 g_requests, g_succeeded;
+static volatile LONG64 g_requests, g_succeeded, g_sent;
 
 static uint32_t
 next(uint32_t *state)
@@ -87,7 +94,7 @@ random_length(uint32_t *rng)
 
 /* Fills 'in' with something the request may accept, and returns its length. */
 static uint32_t
-plausible_input(uint32_t *rng, DWORD code, uint8_t *in, HANDLE event)
+plausible_input(uint32_t *rng, DWORD code, uint8_t *in, HANDLE event, int send_slot)
 {
     /* ldh [12]; jeq #0x800, 0, 1; ret #65535; ret #0 */
     static const uint16_t program[4][4] = {
@@ -98,6 +105,10 @@ plausible_input(uint32_t *rng, DWORD code, uint8_t *in, HANDLE event)
 
     switch (code) {
     case FP_IOCTL_BIND:
+        if (send_slot) {
+            memcpy(in, g_send_guid, 16);
+            return 16;
+        }
         if (g_adapter_count == 0)
             return 0;
         memcpy(in, g_adapters[next(rng) % g_adapter_count].guid, 16);
@@ -122,6 +133,10 @@ plausible_input(uint32_t *rng, DWORD code, uint8_t *in, HANDLE event)
                                                 : ((uint64_t)next(rng) << 32) | next(rng) | 0x10000000u;
         memcpy(in, &event_req, sizeof(event_req));
         return sizeof(event_req);
+    case FP_IOCTL_SET_LOOPBACK:
+        value.value = next(rng) % 3;
+        memcpy(in, &value, sizeof(value));
+        return sizeof(value);
     default:
         return 0;
     }
@@ -133,11 +148,13 @@ worker(void *param)
     static const DWORD codes[] = {
         FP_IOCTL_GET_VERSION, FP_IOCTL_LIST_ADAPTERS, FP_IOCTL_BIND, FP_IOCTL_SET_BPF,
         FP_IOCTL_SET_BUFFER, FP_IOCTL_SET_MIN_TO_COPY, FP_IOCTL_SET_EVENT, FP_IOCTL_GET_STATS,
+        FP_IOCTL_SET_LOOPBACK,
     };
     uint32_t rng = g_seed + 0x9e3779b9u * (1u + (uint32_t)(ULONG_PTR)param);
     uint8_t *in = (uint8_t *)malloc(BUFSIZE), *out = (uint8_t *)malloc(BUFSIZE);
     HANDLE done = CreateEventW(NULL, TRUE, FALSE, NULL), event = CreateEventW(NULL, TRUE, FALSE, NULL);
     uint32_t in_len, out_len, i, slot;
+    int send_slot;
     OVERLAPPED ov;
     DWORD code, n;
 
@@ -148,6 +165,7 @@ worker(void *param)
 
     while (GetTickCount64() < g_end) {
         slot = next(&rng) % SLOTS;
+        send_slot = g_sending && slot < SEND_SLOTS;
 
         if (next(&rng) % 64 == 0) {
             AcquireSRWLockExclusive(&g_slots[slot].lock);
@@ -164,7 +182,17 @@ worker(void *param)
             continue;
         }
         out_len = random_length(&rng);
-        if (next(&rng) % 4 == 0) {
+        if (send_slot && next(&rng) % 2 == 0) {
+            /* Mostly of a length that is accepted. */
+            in_len = (next(&rng) % 8 == 0) ? random_length(&rng) : 14 + next(&rng) % 1501;
+            for (i = 0; i < in_len && i < 64; i++)
+                in[i] = (uint8_t)next(&rng);
+            memset(&ov, 0, sizeof(ov));
+            ov.hEvent = done;
+            n = 0;
+            if (finish(g_slots[slot].handle, &ov, WriteFile(g_slots[slot].handle, in, in_len, &n, &ov), &n))
+                InterlockedIncrement64(&g_sent);
+        } else if (next(&rng) % 4 == 0) {
             memset(&ov, 0, sizeof(ov));
             ov.hEvent = done;
             n = 0;
@@ -172,7 +200,7 @@ worker(void *param)
         } else {
             code = codes[next(&rng) % (sizeof(codes) / sizeof(codes[0]))];
             if (next(&rng) % 4 != 0) {
-                in_len = plausible_input(&rng, code, in, event);
+                in_len = plausible_input(&rng, code, in, event, send_slot);
             } else {
                 in_len = random_length(&rng);
                 for (i = 0; i < in_len && i < 512; i++)
@@ -197,16 +225,26 @@ main(int argc, char **argv)
     static uint8_t list[sizeof(fp_adapter_list) + MAX_ADAPTERS * sizeof(fp_adapter_info)];
     fp_adapter_list header;
     fp_version_info version;
+    WCHAR text[64];
+    CLSID guid;
     HANDLE threads[THREADS], device, done;
     DWORD n, code;
     uintptr_t i;
     int failed = 0;
 
     if (argc < 2) {
-        printf("usage: fuzz_ioctl <seconds> [seed]\n");
+        printf("usage: fuzz_ioctl <seconds> [adapter GUID]\n");
         return 2;
     }
-    g_seed = (argc > 2) ? (uint32_t)strtoul(argv[2], NULL, 0) : (uint32_t)GetTickCount64();
+    if (argc > 2) {
+        if (MultiByteToWideChar(CP_ACP, 0, argv[2], -1, text, 64) == 0 || CLSIDFromString(text, &guid) != S_OK) {
+            printf("not a GUID: %s\n", argv[2]);
+            return 2;
+        }
+        memcpy(g_send_guid, &guid, 16);
+        g_sending = 1;
+    }
+    g_seed = (uint32_t)GetTickCount64();
     printf("seed %u\n", g_seed);
 
     done = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -245,6 +283,9 @@ main(int argc, char **argv)
     if (!control(device, done, FP_IOCTL_GET_VERSION, NULL, 0, &version, sizeof(version), &n) ||
         version.abi != FP_ABI_VERSION)
         failed = 1;
-    printf("%lld requests, %lld succeeded: %s\n", g_requests, g_succeeded, failed ? "FAIL" : "PASS");
+    if (g_sending && g_sent == 0)
+        failed = 1;
+    printf("%lld requests, %lld succeeded, %lld frames sent: %s\n", g_requests, g_succeeded, g_sent,
+           failed ? "FAIL" : "PASS");
     return failed;
 }
