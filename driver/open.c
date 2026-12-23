@@ -1,5 +1,6 @@
 /*
- * Handles to the control device: binding, configuration and reads.
+ * Handles to the control device: binding, configuration and reads. Writes are
+ * in inject.c.
  *
  * See fosspcap.h for the locking rules.
  *
@@ -396,6 +397,11 @@ FpOpenControl(PFP_OPEN Open,
         break;
     case FP_IOCTL_SET_EVENT:
         status = FpOpenSetEvent(Open, request.event, RequestorMode);
+        break;
+    case FP_IOCTL_SET_LOOPBACK:
+        KeAcquireSpinLock(&Open->Lock, &irql);
+        Open->SkipOwn = (request.value == FP_LOOPBACK_OFF);
+        KeReleaseSpinLock(&Open->Lock, irql);
         break;
     case FP_IOCTL_GET_STATS:
         *BytesReturned = FpOpenGetStats(Open, Buffer);

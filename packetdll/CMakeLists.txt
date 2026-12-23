@@ -1,6 +1,7 @@
 # Packet.dll. SPDX-License-Identifier: BSD-3-Clause
 
-add_library(Packet SHARED packet.c adapters.c names.c Packet.def)
+add_library(Packet SHARED packet.c adapters.c names.c
+    "${PROJECT_SOURCE_DIR}/core/sendqueue.c" Packet.def)
 target_include_directories(Packet PRIVATE
     "${PROJECT_SOURCE_DIR}/include"
     "${PROJECT_SOURCE_DIR}/core"

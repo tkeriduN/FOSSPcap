@@ -1,5 +1,5 @@
 /*
- * Packet.dll: handles, capture and the functions that need no driver.
+ * Packet.dll: handles, capture, sending and the functions that need no driver.
  *
  * The interface is WinPcap's, see include/Packet32.h. Functions return FALSE
  * and set the last error on failure.
@@ -9,10 +9,12 @@
  */
 #include "packet_int.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "names.h"
+#include "sendqueue.h"
 #include "version.h"
 
 /* Exported as data; old applications read it instead of PacketGetVersion(). */
@@ -305,17 +307,15 @@ PacketSetMode(LPADAPTER AdapterObject, int mode)
     return TRUE;
 }
 
-/*
- * Whether packets sent through this handle are captured by it. Sending is not
- * supported yet, so both settings are already in effect.
- */
+/* Whether packets sent through this handle are captured by it. */
 BOOLEAN
 PacketSetLoopbackBehavior(LPADAPTER AdapterObject, UINT LoopbackBehavior)
 {
     if (AdapterObject == NULL ||
         (LoopbackBehavior != NPF_DISABLE_LOOPBACK && LoopbackBehavior != NPF_ENABLE_LOOPBACK))
         return fail(ERROR_INVALID_PARAMETER);
-    return TRUE;
+    return control_u32(AdapterObject, FP_IOCTL_SET_LOOPBACK,
+                       (LoopbackBehavior == NPF_ENABLE_LOOPBACK) ? FP_LOOPBACK_ON : FP_LOOPBACK_OFF);
 }
 
 /* Only ever did something for DAG cards; the filter sets the length. */
@@ -438,7 +438,7 @@ PacketGetMonitorMode(PCHAR AdapterName)
     return 0;
 }
 
-/* ---- Sending: not supported yet ---- */
+/* ---- Sending ---- */
 
 BOOLEAN
 PacketSetNumWrites(LPADAPTER AdapterObject, int nwrites)
@@ -449,24 +449,90 @@ PacketSetNumWrites(LPADAPTER AdapterObject, int nwrites)
     return TRUE;
 }
 
+static BOOLEAN
+send_frame(HANDLE device, const void *data, DWORD len)
+{
+    DWORD written;
+
+    return (BOOLEAN)(WriteFile(device, data, len, &written, NULL) != 0);
+}
+
+/*
+ * The driver copies the frame before the write returns, whatever Sync says. It
+ * makes the caller wait if frames are written faster than they can be sent.
+ */
 BOOLEAN
 PacketSendPacket(LPADAPTER AdapterObject, LPPACKET pPacket, BOOLEAN Sync)
 {
-    UNREFERENCED_PARAMETER(AdapterObject);
-    UNREFERENCED_PARAMETER(pPacket);
+    int i;
+
     UNREFERENCED_PARAMETER(Sync);
-    return fail(ERROR_NOT_SUPPORTED);
+    if (AdapterObject == NULL || pPacket == NULL)
+        return fail(ERROR_INVALID_PARAMETER);
+    for (i = 0; i < AdapterObject->NumWrites; i++) {
+        if (!send_frame(AdapterObject->hFile, pPacket->Buffer, pPacket->Length))
+            return FALSE;
+    }
+    return TRUE;
 }
 
+/*
+ * Waits until 'usec' microseconds after 'start'. Sleep() may take a whole tick
+ * of the system timer too long, so the last part is spent polling.
+ */
+static void
+wait_until(LONGLONG start, LONGLONG frequency, uint64_t usec)
+{
+    LARGE_INTEGER now;
+    uint64_t elapsed, left;
+
+    for (;;) {
+        QueryPerformanceCounter(&now);
+        elapsed = (uint64_t)((now.QuadPart - start) / frequency) * 1000000u +
+                  (uint64_t)((now.QuadPart - start) % frequency) * 1000000u / (uint64_t)frequency;
+        if (elapsed >= usec)
+            return;
+        left = (usec - elapsed) / 1000;
+        if (left > 20)
+            Sleep((DWORD)min(left - 20, 60000));
+        else
+            SwitchToThread();
+    }
+}
+
+/*
+ * Sends a queue of packets, with the time between them that their time stamps
+ * say if Sync is set. Returns how much of the queue was sent, in bytes and
+ * including the headers; less than Size means that there was an error.
+ */
 INT
 PacketSendPackets(LPADAPTER AdapterObject, PVOID PacketBuff, ULONG Size, BOOLEAN Sync)
 {
-    UNREFERENCED_PARAMETER(AdapterObject);
-    UNREFERENCED_PARAMETER(PacketBuff);
-    UNREFERENCED_PARAMETER(Size);
-    UNREFERENCED_PARAMETER(Sync);
-    SetLastError(ERROR_NOT_SUPPORTED);
-    return 0;
+    LARGE_INTEGER start, frequency;
+    fp_sendq_rec first, rec;
+    uint32_t off, next;
+
+    if (AdapterObject == NULL || PacketBuff == NULL || Size > INT_MAX) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    memset(&first, 0, sizeof(first));
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&start);
+    for (off = 0; off < Size; off = next) {
+        next = fp_sendq_next((const uint8_t *)PacketBuff, Size, off, &rec);
+        if (next == 0) {
+            SetLastError(ERROR_INVALID_DATA);
+            break;
+        }
+        if (off == 0)
+            first = rec;
+        else if (Sync)
+            wait_until(start.QuadPart, frequency.QuadPart, fp_sendq_delay(&first, &rec));
+        if (!send_frame(AdapterObject->hFile, rec.data, rec.len))
+            break;
+    }
+    return (INT)off;
 }
 
 /* ---- Parts of the WinPcap interface that are not provided ---- */

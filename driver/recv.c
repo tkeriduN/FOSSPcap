@@ -84,7 +84,11 @@ FpCursorRead(void *ctx, uint32_t off, uint32_t len, uint8_t *dst)
 }
 
 static VOID
-FpCaptureNetBuffer(_In_ PFP_MODULE Module, _In_ PNET_BUFFER NetBuffer, _In_ LONG Seconds, _In_ LONG Microseconds)
+FpCaptureNetBuffer(_In_ PFP_MODULE Module,
+                   _In_ PNET_BUFFER NetBuffer,
+                   _In_ LONG Seconds,
+                   _In_ LONG Microseconds,
+                   _In_opt_ const FP_OPEN *Sender)
 {
     ULONG length = NET_BUFFER_DATA_LENGTH(NetBuffer);
     ULONG available = 0;
@@ -112,6 +116,10 @@ FpCaptureNetBuffer(_In_ PFP_MODULE Module, _In_ PNET_BUFFER NetBuffer, _In_ LONG
         open = CONTAINING_RECORD(entry, FP_OPEN, Link);
 
         KeAcquireSpinLockAtDpcLevel(&open->Lock);
+        if (open == Sender && open->SkipOwn) {
+            KeReleaseSpinLockFromDpcLevel(&open->Lock);
+            continue;
+        }
         fp_capture_packet(&open->Capture, &pkt, Seconds, Microseconds);
         if (open->Event != NULL && fp_capture_ready(&open->Capture) &&
             KeReadStateEvent(open->Event) == 0) {
@@ -121,8 +129,10 @@ FpCaptureNetBuffer(_In_ PFP_MODULE Module, _In_ PNET_BUFFER NetBuffer, _In_ LONG
     }
 }
 
-static VOID
-FpCapture(_In_ PFP_MODULE Module, _In_opt_ PNET_BUFFER_LIST NetBufferLists, _In_ BOOLEAN Receive)
+/* Sender is the handle that sends the packets, if they are our own. */
+_Use_decl_annotations_
+VOID
+FpCapture(PFP_MODULE Module, PNET_BUFFER_LIST NetBufferLists, BOOLEAN Receive, const FP_OPEN *Sender)
 {
     /* 1601-01-01 to 1970-01-01 in units of 100 ns. */
     static const LONGLONG epoch = 116444736000000000LL;
@@ -149,7 +159,7 @@ FpCapture(_In_ PFP_MODULE Module, _In_opt_ PNET_BUFFER_LIST NetBufferLists, _In_
             continue;
         }
         for (nb = NET_BUFFER_LIST_FIRST_NB(nbl); nb != NULL; nb = NET_BUFFER_NEXT_NB(nb)) {
-            FpCaptureNetBuffer(Module, nb, seconds, microseconds);
+            FpCaptureNetBuffer(Module, nb, seconds, microseconds, Sender);
         }
     }
     ExReleaseSpinLockShared(&Module->OpensLock, irql);
@@ -178,7 +188,7 @@ FpSendNetBufferLists(NDIS_HANDLE FilterModuleContext,
         return;
     }
 
-    FpCapture(module, NetBufferLists, FALSE);
+    FpCapture(module, NetBufferLists, FALSE, NULL);
     NdisFSendNetBufferLists(module->FilterHandle, NetBufferLists, PortNumber, SendFlags);
 }
 
@@ -196,7 +206,7 @@ FpReceiveNetBufferLists(NDIS_HANDLE FilterModuleContext,
      * Passing on what comes from below is allowed in every state, and because
      * nothing is kept there is no need for a return handler.
      */
-    FpCapture(module, NetBufferLists, TRUE);
+    FpCapture(module, NetBufferLists, TRUE, NULL);
     NdisFIndicateReceiveNetBufferLists(module->FilterHandle,
                                        NetBufferLists,
                                        PortNumber,
