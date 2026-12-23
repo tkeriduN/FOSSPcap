@@ -26,7 +26,7 @@ typedef enum fp_req_result {
 /* The decoded input of a request; which member is set depends on the code. */
 typedef struct fp_request {
     fp_bind_req bind;       /* FP_IOCTL_BIND */
-    uint32_t    value;      /* FP_IOCTL_SET_BUFFER, _SET_MIN_TO_COPY, _SET_LOOPBACK */
+    uint32_t    value;      /* FP_IOCTL_SET_BUFFER, _SET_MIN_TO_COPY, _SET_LOOPBACK, _SET_PROMISCUOUS */
     uint64_t    event;      /* FP_IOCTL_SET_EVENT */
     uint32_t    insn_count; /* FP_IOCTL_SET_BPF; 0 removes the filter */
     uint32_t    list_max;   /* FP_IOCTL_LIST_ADAPTERS: entries that fit */

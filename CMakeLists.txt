@@ -49,6 +49,7 @@ add_library(fosspcap_core STATIC
     core/bpf.c
     core/bpf_validate.c
     core/capture.c
+    core/hwfilter.c
     core/record.c
     core/request.c
     core/ring.c

@@ -51,6 +51,7 @@
 #define FP_IOCTL_SET_EVENT       FP_CTL(0x806u, FP_ACCESS_READ) /* in: fp_event_req */
 #define FP_IOCTL_GET_STATS       FP_CTL(0x807u, FP_ACCESS_READ) /* out: fp_stats */
 #define FP_IOCTL_SET_LOOPBACK    FP_CTL(0x808u, FP_ACCESS_READ) /* in: fp_u32_req, FP_LOOPBACK_* */
+#define FP_IOCTL_SET_PROMISCUOUS FP_CTL(0x809u, FP_ACCESS_READ) /* in: fp_u32_req, 0 or 1 */
 
 /* Whether a handle captures the frames that it sends itself; it does by default. */
 #define FP_LOOPBACK_OFF 0u

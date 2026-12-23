@@ -20,6 +20,7 @@ test_contract(void)
     CHECK_EQ(FP_IOCTL_SET_EVENT, 0x8f056018u);
     CHECK_EQ(FP_IOCTL_GET_STATS, 0x8f05601cu);
     CHECK_EQ(FP_IOCTL_SET_LOOPBACK, 0x8f056020u);
+    CHECK_EQ(FP_IOCTL_SET_PROMISCUOUS, 0x8f056024u);
 
     CHECK_EQ(offsetof(fp_adapter_info, luid), 16);
     CHECK_EQ(offsetof(fp_adapter_info, if_index), 24);
@@ -57,6 +58,7 @@ test_lengths(void)
     only_length(FP_IOCTL_SET_EVENT, 8, 0);
     only_length(FP_IOCTL_GET_STATS, 0, 16);
     only_length(FP_IOCTL_SET_LOOPBACK, 4, 0);
+    only_length(FP_IOCTL_SET_PROMISCUOUS, 4, 0);
 
     for (n = 0; n < 16; n++) {
         CHECK_EQ(fp_request_parse(FP_IOCTL_GET_VERSION, NULL, 0, n, &req), FP_REQ_OUT_SMALL);
@@ -108,10 +110,13 @@ test_values(void)
     CHECK_EQ(fp_request_parse(FP_IOCTL_SET_MIN_TO_COPY, raw + 1, 4, 0, &req), FP_REQ_OK);
     CHECK_EQ(req.value, UINT32_MAX);
 
-    /* Loopback is a switch. */
+    /* Switches. */
     for (value = 0; value < 4; value++) {
         memcpy(raw + 1, &value, 4);
         CHECK_EQ(fp_request_parse(FP_IOCTL_SET_LOOPBACK, raw + 1, 4, 0, &req),
+                 (value <= 1) ? FP_REQ_OK : FP_REQ_BAD_VALUE);
+        CHECK_EQ(req.value, (value <= 1) ? value : 0);
+        CHECK_EQ(fp_request_parse(FP_IOCTL_SET_PROMISCUOUS, raw + 1, 4, 0, &req),
                  (value <= 1) ? FP_REQ_OK : FP_REQ_BAD_VALUE);
         CHECK_EQ(req.value, (value <= 1) ? value : 0);
     }
@@ -148,7 +153,7 @@ test_unknown(void)
         if (fp_request_parse(0x8f050000u | low, in, 16, 64, &req) != FP_REQ_UNKNOWN)
             known++;
     }
-    CHECK_EQ(known, 9);
+    CHECK_EQ(known, 10);
     CHECK_EQ(fp_request_parse(0, in, 16, 64, &req), FP_REQ_UNKNOWN);
 }
 
