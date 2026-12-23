@@ -25,7 +25,7 @@
 
 /* Names of the control device in the kernel, and as opened by Packet.dll. */
 #define FP_DEVICE_NAME  L"\\Device\\FOSSPcap"
-#define FP_DEVICE_LINK  L"\\DosDevices\\Global\\FOSSPcap"
+#define FP_DEVICE_LINK  L"\\DosDevices\\FOSSPcap"
 #define FP_DEVICE_WIN32 L"\\\\.\\Global\\FOSSPcap"
 
 /*

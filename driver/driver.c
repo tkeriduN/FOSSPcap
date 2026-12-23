@@ -1,11 +1,10 @@
 /*
- * FOSSPcap NDIS lightweight filter driver.
+ * FOSSPcap NDIS lightweight filter driver: driver entry and the life cycle of
+ * filter modules.
  *
- * Milestone 0: an empty filter. It registers with NDIS and implements only the
- * four mandatory lifecycle handlers (attach, detach, restart, pause). Because
- * no send, receive or OID handlers are registered, NDIS bypasses this filter
- * for all traffic. The purpose is to prove that the driver builds, installs,
- * binds, survives pause/restart and unloads before any data-path code exists.
+ * The filter observes traffic and never holds on to it: packets are copied
+ * inside the send and receive handlers (recv.c) and passed on unchanged. A
+ * module therefore has nothing outstanding when it is paused or detached.
  *
  * SPDX-License-Identifier: BSD-3-Clause
  * Copyright (c) 2026, Isak Adamssvärd and the FOSSPcap contributors
@@ -18,10 +17,32 @@ FILTER_ATTACH     FpAttach;
 FILTER_DETACH     FpDetach;
 FILTER_RESTART    FpRestart;
 FILTER_PAUSE      FpPause;
+FILTER_STATUS     FpStatus;
 
-static NDIS_HANDLE g_FpFilterDriver;
-static LIST_ENTRY  g_FpModules;
-static KSPIN_LOCK  g_FpModulesLock;
+NDIS_HANDLE g_FpFilterDriver;
+LIST_ENTRY  g_FpModules;
+KSPIN_LOCK  g_FpModulesLock;
+
+_Use_decl_annotations_
+PVOID
+FpAllocate(SIZE_T Size)
+{
+    PVOID memory = ExAllocatePoolUninitialized(NonPagedPoolNx, Size, FP_POOL_TAG);
+
+    if (memory != NULL) {
+        RtlZeroMemory(memory, Size);
+    }
+    return memory;
+}
+
+_Use_decl_annotations_
+VOID
+FpFree(PVOID Memory)
+{
+    if (Memory != NULL) {
+        ExFreePoolWithTag(Memory, FP_POOL_TAG);
+    }
+}
 
 _Use_decl_annotations_
 NTSTATUS
@@ -57,6 +78,10 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     chars.DetachHandler = FpDetach;
     chars.RestartHandler = FpRestart;
     chars.PauseHandler = FpPause;
+    chars.SendNetBufferListsHandler = FpSendNetBufferLists;
+    chars.ReceiveNetBufferListsHandler = FpReceiveNetBufferLists;
+    /* Required of every filter that has a receive handler. */
+    chars.StatusHandler = FpStatus;
 
     DriverObject->DriverUnload = FpUnload;
 
@@ -65,6 +90,13 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
                                        &chars,
                                        &g_FpFilterDriver);
     if (status != NDIS_STATUS_SUCCESS) {
+        g_FpFilterDriver = NULL;
+        return status;
+    }
+
+    status = FpDeviceCreate();
+    if (!NT_SUCCESS(status)) {
+        NdisFDeregisterFilterDriver(g_FpFilterDriver);
         g_FpFilterDriver = NULL;
     }
     return status;
@@ -76,12 +108,38 @@ FpUnload(PDRIVER_OBJECT DriverObject)
 {
     UNREFERENCED_PARAMETER(DriverObject);
 
-    /* NDIS detaches every module before the driver is unloaded. */
+    /* The I/O manager does not unload a driver while handles are open. */
+    FpDeviceDelete();
+
+    /* This detaches every module that is still attached. */
     if (g_FpFilterDriver != NULL) {
         NdisFDeregisterFilterDriver(g_FpFilterDriver);
         g_FpFilterDriver = NULL;
     }
     NT_ASSERT(IsListEmpty(&g_FpModules));
+}
+
+/*
+ * The base miniport is named "\DEVICE\{GUID}". The GUID is what user mode knows
+ * the adapter by.
+ */
+static BOOLEAN
+FpParseMiniportName(_In_ PNDIS_STRING Name, _Out_ GUID *Guid)
+{
+    UNICODE_STRING tail;
+    USHORT chars, i;
+
+    RtlZeroMemory(Guid, sizeof(*Guid));
+    if (Name == NULL || Name->Buffer == NULL) {
+        return FALSE;
+    }
+    chars = Name->Length / sizeof(WCHAR);
+    for (i = chars; i > 0 && Name->Buffer[i - 1] != L'\\'; i--) {
+    }
+    tail.Buffer = Name->Buffer + i;
+    tail.Length = (USHORT)((chars - i) * sizeof(WCHAR));
+    tail.MaximumLength = tail.Length;
+    return NT_SUCCESS(RtlGUIDFromString(&tail, Guid));
 }
 
 _Use_decl_annotations_
@@ -97,19 +155,18 @@ FpAttach(NDIS_HANDLE NdisFilterHandle,
 
     UNREFERENCED_PARAMETER(FilterDriverContext);
 
-    module = (PFP_MODULE)NdisAllocateMemoryWithTagPriority(NdisFilterHandle,
-                                                           sizeof(*module),
-                                                           FP_POOL_TAG,
-                                                           NormalPoolPriority);
+    module = (PFP_MODULE)FpAllocate(sizeof(*module));
     if (module == NULL) {
         return NDIS_STATUS_RESOURCES;
     }
-    NdisZeroMemory(module, sizeof(*module));
     module->FilterHandle = NdisFilterHandle;
     module->State = FpModulePaused;
     module->MediaType = AttachParameters->MiniportMediaType;
     module->BaseMiniportIfIndex = AttachParameters->BaseMiniportIfIndex;
     module->BaseMiniportNetLuid = AttachParameters->BaseMiniportNetLuid;
+    module->HasGuid = FpParseMiniportName(AttachParameters->BaseMiniportName, &module->Guid);
+    module->OpensLock = 0;
+    InitializeListHead(&module->Opens);
 
     NdisZeroMemory(&attrs, sizeof(attrs));
     attrs.Header.Type = NDIS_OBJECT_TYPE_FILTER_ATTRIBUTES;
@@ -119,7 +176,7 @@ FpAttach(NDIS_HANDLE NdisFilterHandle,
 
     status = NdisFSetAttributes(NdisFilterHandle, module, &attrs);
     if (status != NDIS_STATUS_SUCCESS) {
-        NdisFreeMemory(module, 0, 0);
+        FpFree(module);
         return status;
     }
 
@@ -135,15 +192,12 @@ VOID
 FpDetach(NDIS_HANDLE FilterModuleContext)
 {
     PFP_MODULE module = (PFP_MODULE)FilterModuleContext;
-    KIRQL irql;
 
     NT_ASSERT(module->State == FpModulePaused);
 
-    KeAcquireSpinLock(&g_FpModulesLock, &irql);
-    RemoveEntryList(&module->Link);
-    KeReleaseSpinLock(&g_FpModulesLock, irql);
-
-    NdisFreeMemory(module, 0, 0);
+    /* Handles survive the module; their readers are told that it is gone. */
+    FpModuleRemove(module);
+    FpFree(module);
 }
 
 _Use_decl_annotations_
@@ -155,7 +209,7 @@ FpRestart(NDIS_HANDLE FilterModuleContext,
 
     UNREFERENCED_PARAMETER(RestartParameters);
 
-    module->State = FpModuleRunning;
+    InterlockedExchange(&module->State, FpModuleRunning);
     return NDIS_STATUS_SUCCESS;
 }
 
@@ -169,9 +223,19 @@ FpPause(NDIS_HANDLE FilterModuleContext,
     UNREFERENCED_PARAMETER(PauseParameters);
 
     /*
-     * Nothing is ever outstanding in this milestone, so the pause completes
-     * synchronously. Once the filter originates sends, this must wait for them.
+     * NDIS pauses the drivers above this one first, so no send can be on its
+     * way through FpSendNetBufferLists(), and this driver has nothing of its
+     * own outstanding. Once it originates sends, this must wait for them.
      */
-    module->State = FpModulePaused;
+    InterlockedExchange(&module->State, FpModulePaused);
     return NDIS_STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+VOID
+FpStatus(NDIS_HANDLE FilterModuleContext, PNDIS_STATUS_INDICATION StatusIndication)
+{
+    PFP_MODULE module = (PFP_MODULE)FilterModuleContext;
+
+    NdisFIndicateStatus(module->FilterHandle, StatusIndication);
 }
