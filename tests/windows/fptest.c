@@ -159,6 +159,7 @@ typedef struct seen {
     u_short port; /* of the local end, host byte order */
     int     syn;
     int     synack;
+    int     count; /* of ids, which may be more than MAX_IDS */
     int     total;
     packet_id ids[MAX_IDS];
 } seen;
@@ -172,11 +173,12 @@ get16(const u_char *p)
 static void
 remember(seen *s, char kind, const struct pcap_pkthdr *h, const u_char *ip, const u_char *tcp)
 {
-    int n = s->syn + s->synack;
-    packet_id *id = &s->ids[n];
+    int n = s->count++;
+    packet_id *id;
 
     if (n >= MAX_IDS)
         return;
+    id = &s->ids[n];
     id->time = h->ts;
     id->kind = kind;
     id->ip_id = get16(ip + 4);
@@ -193,10 +195,10 @@ print_ids(const seen *s)
     const packet_id *id;
     int i;
 
-    for (i = 0; i < s->syn + s->synack && i < MAX_IDS; i++) {
+    for (i = 0; i < s->count && i < MAX_IDS; i++) {
         id = &s->ids[i];
         printf("        %ld.%06ld %s id 0x%04x ttl %u sum 0x%04x len %u seq %u ack %u\n",
-               (long)id->time.tv_sec, (long)id->time.tv_usec, (id->kind == 'S') ? "SYN    " : "SYN-ACK",
+               (long)id->time.tv_sec, (long)id->time.tv_usec, (id->kind == 'S') ? "SYN    " : (id->kind == 'A') ? "SYN-ACK" : "FIN    ",
                id->ip_id, id->ttl, id->ip_checksum, id->length, id->seq, id->ack);
     }
 }
@@ -210,7 +212,7 @@ print_ids(const seen *s)
 static int
 has_duplicate(const seen *s, char kind)
 {
-    int n = min(s->syn + s->synack, MAX_IDS), i, j;
+    int n = min(s->count, MAX_IDS), i, j;
 
     for (i = 0; i < n; i++) {
         for (j = i + 1; j < n; j++) {
@@ -246,6 +248,8 @@ on_packet(u_char *user, const struct pcap_pkthdr *h, const u_char *data)
         remember(s, 'A', h, ip, tcp);
         s->synack++;
     }
+    if ((tcp[13] & 0x01) != 0 && get16(tcp + 2) == s->port)
+        remember(s, 'F', h, ip, tcp); /* the end of the connection, from the target */
 }
 
 /* A socket with a local port, so that a filter can be set before connecting. */
@@ -280,11 +284,13 @@ connect_and_close(SOCKET s)
 
 /*
  * Four captures of the same handshake at the same time. Each must have its own
- * filter, and must see each packet once. Returns whether the answer was seen
- * more than once, which is for the caller to judge.
+ * filter, and must see each packet once.
+ *
+ * Some networks now and then deliver a SYN-ACK twice, even back to back. The
+ * driver is to blame if everything that is received comes twice.
  */
-static int
-capture_handshake(void)
+static void
+test_handshake(void)
 {
     static const char *const names[CAPTURES] = {
         "kernel filter", "filter for something else", "filter the kernel rejects", "no filter",
@@ -324,7 +330,7 @@ capture_handshake(void)
             ok = ok && result[i].total == 0;
         else
             ok = ok && result[i].syn >= 1 && result[i].synack >= 1 && !has_duplicate(&result[i], 'S');
-        twice = twice || has_duplicate(&result[i], 'A');
+        twice = twice || (has_duplicate(&result[i], 'A') && has_duplicate(&result[i], 'F'));
     }
     print_ids(&result[0]);
     check(pcap_datalink(p[3]) == DLT_EN10MB, "the link type is Ethernet");
@@ -335,25 +341,7 @@ capture_handshake(void)
         pcap_close(p[i]);
     sprintf_s(text, sizeof(text), "a TCP handshake is captured by each of %d captures, the SYN once", CAPTURES);
     check(ok, text);
-    return twice;
-}
-
-/*
- * Some networks now and then deliver a SYN-ACK twice, even back to back. A
- * driver that captures packets twice does it every time.
- */
-static void
-test_handshake(void)
-{
-    int twice, tries = 0;
-
-    do {
-        twice = capture_handshake();
-        tries++;
-        if (twice)
-            printf("      the SYN-ACK came twice in attempt %d\n", tries);
-    } while (twice && tries < 3);
-    check(!twice, "the SYN-ACK is captured once");
+    check(!twice, "received packets are captured once");
 }
 
 static void
@@ -471,6 +459,53 @@ is_adapter_promiscuous(const char *when)
 }
 
 /*
+ * One connection; whether the SYN-ACK, or else everything received, comes twice.
+ * Returns whether its end was seen, without which that cannot be told.
+ */
+static int
+count_duplicates(int *synack, int *all)
+{
+    seen result = {0};
+    char filter[64];
+    ULONGLONG end;
+    pcap_t *p;
+    SOCKET s = bound_socket(&result.port);
+    int i;
+
+    sprintf_s(filter, sizeof(filter), "tcp port %u", result.port);
+    p = open_capture(filter, 50, 1);
+    connect_and_close(s);
+    end = GetTickCount64() + 500;
+    while (GetTickCount64() < end)
+        pcap_dispatch(p, -1, on_packet, (u_char *)&result);
+    pcap_close(p);
+    *synack += has_duplicate(&result, 'A');
+    *all += has_duplicate(&result, 'A') && has_duplicate(&result, 'F');
+    for (i = 0; i < min(result.count, MAX_IDS); i++) {
+        if (result.ids[i].kind == 'F')
+            return 1;
+    }
+    return 0;
+}
+
+/* Tells duplicates that promiscuous mode causes from those of the network. */
+static void
+test_duplicates(void)
+{
+    enum { ROUNDS = 24 };
+    int synack[2] = {0}, all[2] = {0}, ended = 0, i;
+
+    for (i = 0; i < ROUNDS; i++) {
+        g_promiscuous = ((i + 1) / 2) % 2; /* 0 1 1 0 0 1 1 0 ... */
+        ended += count_duplicates(&synack[g_promiscuous], &all[g_promiscuous]);
+    }
+    g_promiscuous = 0;
+    printf("      SYN-ACK twice: %d of %d normally, %d of %d in promiscuous mode; %d ends seen\n", synack[0],
+           ROUNDS / 2, synack[1], ROUNDS / 2, ended);
+    check(ended >= ROUNDS / 2 && all[0] == 0 && all[1] == 0, "in neither mode is everything received twice");
+}
+
+/*
  * Captures that overlap, so that the adapter goes in and out of the mode while
  * some are open. The network has to work all the time.
  */
@@ -507,6 +542,8 @@ test_promiscuous(void)
         pcap_close(first);
     }
     check(1, "the network works while promiscuous mode is turned on and off");
+
+    test_duplicates();
 
     printf("      and now in promiscuous mode:\n");
     g_promiscuous = 1;
