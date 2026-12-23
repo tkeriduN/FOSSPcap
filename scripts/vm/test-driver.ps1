@@ -17,7 +17,7 @@
     SPDX-License-Identifier: BSD-3-Clause
 
 .EXAMPLE
-    .\test-m2.ps1 -DisableAdapter -FuzzSeconds 600
+    .\test-driver.ps1 -DisableAdapter -FuzzSeconds 600
 #>
 [CmdletBinding()]
 param(
@@ -27,7 +27,7 @@ param(
     [switch]$DisableAdapter,
     [switch]$Uninstall,
     [string]$WiresharkDir = (Join-Path $env:ProgramFiles 'Wireshark'),
-    [string]$ReportPath = (Join-Path (Get-Location) 'fosspcap-m2-report.txt')
+    [string]$ReportPath = (Join-Path (Get-Location) 'fosspcap-test-report.txt')
 )
 
 Set-StrictMode -Version Latest
@@ -135,7 +135,7 @@ function Test-Wireshark {
     Remove-Item $file -ErrorAction SilentlyContinue
 }
 
-Set-Content -Path $ReportPath -Value "FOSSPcap M2 report  $(Get-Date -Format s)" -Encoding UTF8
+Set-Content -Path $ReportPath -Value "FOSSPcap test report  $(Get-Date -Format s)" -Encoding UTF8
 $os = Get-CimInstance Win32_OperatingSystem
 Write-Line "OS: $($os.Caption) $($os.Version) $($os.OSArchitecture)"
 $service = Get-CimInstance Win32_SystemDriver -Filter "Name='fosspcap'"
@@ -146,6 +146,25 @@ if ($state -ne 'Running') { throw 'Install the driver first, with install-dev.ps
 foreach ($arch in 'x64', 'x86') {
     Invoke-Test "capture, $arch" (Join-Path $PSScriptRoot "$arch\fptest.exe") @($TargetHost, "$TargetPort")
 }
+$compat = Get-CimInstance Win32_Service -Filter "Name='npcap'"
+if ($compat -and $compat.PathName -like '*fosspcap-compat.exe*') {
+    Add-Result 'the npcap service is running' ($compat.State -eq 'Running') $compat.State
+    # Programs for Npcap add these folders to their search path.
+    foreach ($arch in @{ x64 = 'System32' }, @{ x86 = 'SysWOW64' }) {
+        $name = [string]@($arch.Keys)[0]
+        $folder = Join-Path $env:SystemRoot "$($arch[$name])\Npcap"
+        $alone = New-Item -ItemType Directory (Join-Path ([IO.Path]::GetTempPath()) "fosspcap-$name") -Force
+        Copy-Item (Join-Path $PSScriptRoot "$name\fptest.exe") $alone
+        $path = $env:PATH
+        $env:PATH = "$folder;$path"
+        Invoke-Test "capture with the DLLs in $folder" (Join-Path $alone 'fptest.exe') @($TargetHost, "$TargetPort")
+        $env:PATH = $path
+        Remove-Item $alone -Recurse
+    }
+} else {
+    Write-Line 'SKIP  Npcap compatibility (not installed)'
+}
+
 Invoke-Test 'libpcap findalldevstest' (Join-Path $PSScriptRoot 'x64\findalldevstest.exe')
 
 $dumpcap = Join-Path $WiresharkDir 'dumpcap.exe'
@@ -187,7 +206,11 @@ if ($Uninstall) {
         $thumbprint = [Security.Cryptography.X509Certificates.X509Certificate2]::new($_.FullName).Thumbprint
         Get-ChildItem Cert:\LocalMachine\Root, Cert:\LocalMachine\TrustedPublisher | Where-Object Thumbprint -eq $thumbprint
     }) + @(Get-ChildItem (Join-Path $WiresharkDir 'fosspcap-files.txt') -ErrorAction SilentlyContinue)
-    Add-Result 'no certificate or Wireshark files are left' ($leftovers.Count -eq 0) "$($leftovers.Count) left"
+    if ($compat -and $compat.PathName -like '*fosspcap-compat.exe*') {
+        $leftovers += @(Get-Service npcap -ErrorAction SilentlyContinue)
+        $leftovers += @(Get-Item "$env:SystemRoot\System32\Npcap", "$env:SystemRoot\SysWOW64\Npcap" -ErrorAction SilentlyContinue)
+    }
+    Add-Result 'no certificate, service or DLLs are left' ($leftovers.Count -eq 0) "$($leftovers.Count) left"
     Add-Result 'the network works after uninstalling' (Wait-Network) 'no connection'
 }
 

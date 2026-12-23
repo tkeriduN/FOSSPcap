@@ -129,7 +129,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build "$env:RUNNER_TEMP\tests" --config Release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $bin = New-Item -ItemType Directory "$env:RUNNER_TEMP\sdk\Bin"
+          $bin = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\sdk\Bin"
           Copy-Item "$env:RUNNER_TEMP\sdk\wpcap.dll" $bin
           Get-ChildItem -Recurse "$env:RUNNER_TEMP\sdk\Lib" -Filter Packet.dll | Copy-Item -Destination $bin
           foreach ($name in $programs + 'fptest' + 'fuzz_ioctl') {
@@ -187,7 +187,7 @@ jobs:
         run: choco install wireshark --no-progress -y
       - name: Install
         shell: pwsh
-        run: .\vm-package\install-dev.ps1 -PackageDir vm-package -WiresharkDir "$env:ProgramFiles\Wireshark"
+        run: .\vm-package\install-dev.ps1 -PackageDir vm-package -WiresharkDir "$env:ProgramFiles\Wireshark" -NpcapCompat
       # The rule classes that work without a reboot: special pool, IRQL checking,
       # pool tracking, I/O verification, security, miscellaneous, DDI compliance.
       # The driver has to be loaded already.
@@ -196,7 +196,7 @@ jobs:
         run: verifier /dif 1 2 4 5 9 12 18 /now /driver fosspcap.sys
       - name: Test and uninstall
         shell: pwsh
-        run: .\vm-package\test-m2.ps1 -FuzzSeconds 60 -Uninstall
+        run: .\vm-package\test-driver.ps1 -FuzzSeconds 60 -Uninstall
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

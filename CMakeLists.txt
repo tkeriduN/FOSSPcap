@@ -57,6 +57,7 @@ fp_set_warnings(fosspcap_core)
 
 if(WIN32)
     add_subdirectory(packetdll)
+    add_subdirectory(compat)
 endif()
 
 if(FOSSPCAP_HOST_TESTS)
