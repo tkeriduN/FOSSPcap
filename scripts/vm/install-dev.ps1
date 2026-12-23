@@ -181,11 +181,14 @@ if (-not (Test-TestSigning)) {
     throw 'Test signing is not enabled. Run "bcdedit /set testsigning on" (Secure Boot must be off) and reboot.'
 }
 
-$inf = Get-ChildItem -Path $PackageDir -Recurse -Filter $InfName | Select-Object -First 1
-if (-not $inf) { throw "$InfName not found under $PackageDir" }
-foreach ($name in 'fosspcap.sys', 'fosspcap.cat') {
-    if (-not (Test-Path (Join-Path $inf.DirectoryName $name))) { throw "$name not found next to $($inf.FullName)" }
-}
+# The build output has a second copy of the INF file, without a catalog.
+$inf = Get-ChildItem -Path $PackageDir -Recurse -Filter $InfName |
+    Where-Object {
+        (Test-Path (Join-Path $_.DirectoryName 'fosspcap.sys')) -and
+        (Test-Path (Join-Path $_.DirectoryName 'fosspcap.cat'))
+    } |
+    Select-Object -First 1
+if (-not $inf) { throw "No folder with $InfName, fosspcap.sys and fosspcap.cat under $PackageDir" }
 $certificate = Get-ChildItem -Path $PackageDir -Recurse -Filter *.cer | Select-Object -First 1
 if (-not $certificate) { throw "No test certificate (*.cer) found under $PackageDir" }
 
