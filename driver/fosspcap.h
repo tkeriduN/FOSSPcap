@@ -35,9 +35,14 @@
  *   4. FP_OPEN.Lock        the capture state of one handle
  *
  * FP_GUARD.Lock may be acquired with 2 held. Nothing is acquired under it or
- * under FP_MODULE.OidLock. Capturing takes only 3 (shared) and 4. It holds 3 for as long as it uses
- * a handle, so once a handle has been unlinked under 3 (exclusive) no packet
- * can reach it and it may be freed. No reference counts are needed.
+ * under FP_MODULE.OidLock. Capturing takes only 3 (shared) and 4. It holds 3
+ * for as long as it uses a handle, so once a handle has been unlinked under 3
+ * (exclusive) no packet can reach it and it may be freed. No reference counts
+ * are needed.
+ *
+ * NDIS waits for guards and for whoever changes the packet filter. A thread is
+ * in a critical region while it holds either, or else suspending it from user
+ * mode would hang the network.
  */
 
 /* Counts what uses a module, and waits for it to end. */
@@ -46,6 +51,14 @@ typedef struct _FP_GUARD {
     fp_gate    Gate;
     KEVENT     Idle; /* set when a closed gate becomes idle */
 } FP_GUARD, *PFP_GUARD;
+
+/* An OID request of our own. */
+typedef struct _FP_OID {
+    NDIS_OID_REQUEST Request;
+    KEVENT           Done;
+    NDIS_STATUS      Status;
+    ULONG            Value;
+} FP_OID, *PFP_OID;
 
 /* State of one filter module, i.e. one attachment to a network adapter. */
 typedef enum _FP_MODULE_STATE {
@@ -69,7 +82,7 @@ typedef struct _FP_MODULE {
     FP_GUARD      SendGuard;    /* sends in progress; closed while paused */
     volatile ULONG Mtu;
     UCHAR         Mac[6];
-    BOOLEAN       HasMac;
+    BOOLEAN       CanSift;      /* 'Mac' is all the adapter receives for */
     volatile LONG Sift;         /* keep packets for others from the drivers above */
 
     /* OID requests, see oid.c. */
@@ -82,6 +95,7 @@ typedef struct _FP_MODULE {
     BOOLEAN       OidPendingIsFilter;
     fp_hwfilter   HwFilter;     /* belongs to whoever has set FilterBusy */
     ULONG         FilterValue;  /* likewise */
+    FP_OID        OwnOid;       /* likewise */
 } FP_MODULE, *PFP_MODULE;
 
 /* One handle to the control device. */
@@ -90,6 +104,7 @@ typedef struct _FP_OPEN {
     PFP_MODULE   Module;      /* NULL before binding and after the adapter went away */
     EX_PUSH_LOCK RequestLock;
     BOOLEAN      Bound;       /* has been bound, under RequestLock */
+    BOOLEAN      Closed;      /* no more control requests, under RequestLock */
     KSPIN_LOCK   Lock;        /* protects everything below */
     fp_capture   Capture;
     PKEVENT      Event;       /* wakes the reader; may be NULL */
@@ -198,7 +213,14 @@ FILTER_SEND_NET_BUFFER_LISTS_COMPLETE FpSendNetBufferListsComplete;
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID FpOidInit(_Inout_ PFP_MODULE Module, _In_ const NDIS_FILTER_ATTACH_PARAMETERS *AttachParameters);
 
-/* Waits for our own requests, and turns promiscuous mode off. */
+/*
+ * Lets promiscuous mode take effect or not. It is off while the module is
+ * paused, so that the adapter is as we found it when the module is detached.
+ */
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID FpOidSetActive(_Inout_ PFP_MODULE Module, _In_ BOOLEAN Active);
+
+/* Waits for our own requests. */
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID FpOidStop(_Inout_ PFP_MODULE Module);
 

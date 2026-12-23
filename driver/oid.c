@@ -16,14 +16,7 @@
 #include "fosspcap.h"
 
 C_ASSERT(FP_HWF_PROMISCUOUS == NDIS_PACKET_TYPE_PROMISCUOUS);
-
-/* A request of our own. */
-typedef struct _FP_OID {
-    NDIS_OID_REQUEST Request;
-    KEVENT           Done;
-    NDIS_STATUS      Status;
-    ULONG            Value;
-} FP_OID, *PFP_OID;
+C_ASSERT(FP_HWF_ALL_LOCAL == NDIS_PACKET_TYPE_ALL_LOCAL);
 
 /*
  * What a request that we passed down belongs to: the request from above that it
@@ -49,8 +42,7 @@ static NDIS_STATUS FpFilterForward(_Inout_ PFP_MODULE Module, _Inout_ PNDIS_OID_
 static VOID
 FpFilterPublish(_Inout_ PFP_MODULE Module)
 {
-    /* Without its address there is no telling what is for this computer. */
-    InterlockedExchange(&Module->Sift, Module->HasMac && Module->HwFilter.sift);
+    InterlockedExchange(&Module->Sift, Module->CanSift && Module->HwFilter.sift);
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -272,18 +264,15 @@ FpCancelOidRequest(NDIS_HANDLE FilterModuleContext, PVOID RequestId)
 
 /* ---- Requests of our own ---- */
 
-/* Queries or sets a ULONG, and waits for the answer. */
+/* Queries or sets a ULONG, and waits for the answer. The caller has the turn. */
 _IRQL_requires_(PASSIVE_LEVEL)
 static NDIS_STATUS
-FpOidRun(_In_ PFP_MODULE Module, _In_ NDIS_REQUEST_TYPE Type, _In_ NDIS_OID Oid, _Inout_ PULONG Value)
+FpOidRun(_Inout_ PFP_MODULE Module, _In_ NDIS_REQUEST_TYPE Type, _In_ NDIS_OID Oid, _Inout_ PULONG Value)
 {
-    PFP_OID own;
+    PFP_OID own = &Module->OwnOid;
     NDIS_STATUS status;
 
-    own = (PFP_OID)FpAllocate(sizeof(*own));
-    if (own == NULL) {
-        return NDIS_STATUS_RESOURCES;
-    }
+    RtlZeroMemory(own, sizeof(*own));
     KeInitializeEvent(&own->Done, NotificationEvent, FALSE);
     own->Value = *Value;
     own->Request.Header.Type = NDIS_OBJECT_TYPE_OID_REQUEST;
@@ -315,21 +304,20 @@ FpOidRun(_In_ PFP_MODULE Module, _In_ NDIS_REQUEST_TYPE Type, _In_ NDIS_OID Oid,
             *Value = own->Value;
         }
     }
-    FpFree(own);
     return status;
 }
 
-/* Tells the adapter about the number of users. The caller has the turn. */
+/* Tells the adapter if promiscuous mode is to change. The caller has the turn. */
 _IRQL_requires_(PASSIVE_LEVEL)
 static NDIS_STATUS
-FpFilterUpdate(_Inout_ PFP_MODULE Module)
+FpFilterUpdate(_Inout_ PFP_MODULE Module, _In_ BOOLEAN Always)
 {
     NDIS_STATUS status = NDIS_STATUS_SUCCESS;
     ULONG value;
 
     value = fp_hwf_prepare(&Module->HwFilter, Module->HwFilter.above);
     FpFilterPublish(Module);
-    if (value != Module->HwFilter.card) {
+    if (Always || value != Module->HwFilter.card) {
         status = FpOidRun(Module, NdisRequestSetInformation, OID_GEN_CURRENT_PACKET_FILTER, &value);
     }
     fp_hwf_commit(&Module->HwFilter, status == NDIS_STATUS_SUCCESS);
@@ -355,7 +343,8 @@ FpFilterAddUser(_Inout_ PFP_MODULE Module)
     }
     if (status == NDIS_STATUS_SUCCESS) {
         Module->HwFilter.users++;
-        status = FpFilterUpdate(Module);
+        /* An adapter that has been reset may have forgotten what it was told. */
+        status = FpFilterUpdate(Module, TRUE);
         if (status != NDIS_STATUS_SUCCESS) {
             Module->HwFilter.users--;
         }
@@ -372,7 +361,8 @@ FpFilterRemoveUser(_Inout_ PFP_MODULE Module)
 {
     FpFilterAcquire(Module);
     Module->HwFilter.users--;
-    (VOID)FpFilterUpdate(Module);
+    /* If this fails, FpOidSetActive() tries again. */
+    (VOID)FpFilterUpdate(Module, FALSE);
     FpFilterRelease(Module);
 }
 
@@ -382,14 +372,34 @@ _Use_decl_annotations_
 VOID
 FpOidInit(PFP_MODULE Module, const NDIS_FILTER_ATTACH_PARAMETERS *AttachParameters)
 {
+    const NDIS_RECEIVE_FILTER_CAPABILITIES *filters;
+
     KeInitializeSpinLock(&Module->OidLock);
     KeInitializeEvent(&Module->FilterFree, NotificationEvent, TRUE);
     FpGuardInit(&Module->OidGuard, MAXULONG / 2);
     fp_hwf_init(&Module->HwFilter);
     if (AttachParameters->MacAddressLength == sizeof(Module->Mac)) {
         RtlCopyMemory(Module->Mac, AttachParameters->CurrentMacAddress, sizeof(Module->Mac));
-        Module->HasMac = TRUE;
+        /*
+         * With VMQ or SR-IOV the adapter also receives for the addresses of
+         * virtual machines, and those packets must get through.
+         */
+        filters = AttachParameters->ReceiveFilterCapabilities;
+        Module->CanSift = (BOOLEAN)(filters == NULL ||
+                                    (filters->EnabledFilterTypes & NDIS_RECEIVE_FILTER_VMQ_FILTERS_ENABLED) == 0);
     }
+}
+
+_Use_decl_annotations_
+VOID
+FpOidSetActive(PFP_MODULE Module, BOOLEAN Active)
+{
+    FpFilterAcquire(Module);
+    Module->HwFilter.active = Active;
+    if (Module->HwFilter.known) {
+        (VOID)FpFilterUpdate(Module, FALSE);
+    }
+    FpFilterRelease(Module);
 }
 
 _Use_decl_annotations_
@@ -397,14 +407,7 @@ VOID
 FpOidStop(PFP_MODULE Module)
 {
     FpGuardClose(&Module->OidGuard);
-
-    /* Captures may still have been open. Leave the adapter as we found it. */
-    FpFilterAcquire(Module);
-    if (Module->HwFilter.users != 0) {
-        Module->HwFilter.users = 0;
-        (VOID)FpFilterUpdate(Module);
-    }
-    FpFilterRelease(Module);
+    NT_ASSERT(!Module->FilterBusy && !Module->HwFilter.active);
 }
 
 _Use_decl_annotations_

@@ -161,22 +161,28 @@ FpOpenWrite(PFP_OPEN Open, const UCHAR *Data, ULONG Length)
     /*
      * A program that writes faster than the adapter sends is slowed down. The
      * module may go away while this waits, so it is looked up each time.
+     *
+     * A pause waits for this thread, so it must not be suspended in the guard.
      */
     for (;;) {
+        KeEnterCriticalRegion();
         status = FpSendEnter(Open, Length, &module);
         if (status != STATUS_DEVICE_BUSY || KeQueryInterruptTime() >= deadline) {
             break;
         }
+        KeLeaveCriticalRegion();
         delay.QuadPart = -10000; /* 1 ms */
         (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
     }
     if (module == NULL) {
+        KeLeaveCriticalRegion();
         return status;
     }
 
     nbl = FpFrameCreate(module, Data, Length);
     if (nbl == NULL) {
         FpGuardLeave(&module->SendGuard, 1);
+        KeLeaveCriticalRegion();
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
@@ -188,6 +194,7 @@ FpOpenWrite(PFP_OPEN Open, const UCHAR *Data, ULONG Length)
 
     NdisFSendNetBufferLists(module->FilterHandle, nbl, NDIS_DEFAULT_PORT_NUMBER, 0);
     FpGuardLeave(&module->SendGuard, 1);
+    KeLeaveCriticalRegion();
     return STATUS_SUCCESS;
 }
 

@@ -224,6 +224,7 @@ FpRestart(NDIS_HANDLE FilterModuleContext,
     PFP_MODULE module = (PFP_MODULE)FilterModuleContext;
 
     InterlockedExchange(&module->State, FpModuleRunning);
+    FpOidSetActive(module, TRUE);
     FpSendStart(module, RestartParameters->RestartAttributes);
     return NDIS_STATUS_SUCCESS;
 }
@@ -244,6 +245,7 @@ FpPause(NDIS_HANDLE FilterModuleContext,
      */
     InterlockedExchange(&module->State, FpModulePaused);
     FpGuardClose(&module->SendGuard);
+    FpOidSetActive(module, FALSE);
     return NDIS_STATUS_SUCCESS;
 }
 

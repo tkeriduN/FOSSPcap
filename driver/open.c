@@ -56,9 +56,13 @@ FpOpenUnbind(PFP_OPEN Open)
     PFP_MODULE module;
     KIRQL irql;
 
+    /*
+     * Requests that are still on their way must not undo any of this, so they
+     * are refused from now on.
+     */
     FpOpenLock(Open);
+    Open->Closed = TRUE;
     (VOID)FpOpenSetPromiscuous(Open, FALSE);
-    FpOpenUnlock(Open);
 
     KeAcquireSpinLock(&g_FpModulesLock, &irql);
     module = Open->Module;
@@ -70,6 +74,7 @@ FpOpenUnbind(PFP_OPEN Open)
         Open->Module = NULL;
     }
     KeReleaseSpinLock(&g_FpModulesLock, irql);
+    FpOpenUnlock(Open);
 }
 
 _Use_decl_annotations_
@@ -372,6 +377,10 @@ FpOpenControl(PFP_OPEN Open,
     }
 
     FpOpenLock(Open);
+    if (Open->Closed) {
+        FpOpenUnlock(Open);
+        return STATUS_FILE_CLOSED;
+    }
     switch (Code) {
     case FP_IOCTL_GET_VERSION:
         *BytesReturned = FpGetVersion(Buffer);
