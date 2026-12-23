@@ -41,7 +41,7 @@
 
 #define FP_IOCTL_GET_VERSION     FP_CTL(0x800u, FP_ACCESS_ANY)  /* out: fp_version_info */
 #define FP_IOCTL_LIST_ADAPTERS   FP_CTL(0x801u, FP_ACCESS_READ) /* out: fp_adapter_list */
-#define FP_IOCTL_BIND            FP_CTL(0x802u, FP_ACCESS_READ) /* in: fp_bind_req */
+#define FP_IOCTL_BIND            FP_CTL(0x802u, FP_ACCESS_READ) /* in: fp_bind_req, out: fp_adapter_info */
 #define FP_IOCTL_SET_BPF         FP_CTL(0x803u, FP_ACCESS_READ) /* in: BPF instructions */
 #define FP_IOCTL_SET_BUFFER      FP_CTL(0x804u, FP_ACCESS_READ) /* in: fp_u32_req, bytes */
 #define FP_IOCTL_SET_MIN_TO_COPY FP_CTL(0x805u, FP_ACCESS_READ) /* in: fp_u32_req, bytes */

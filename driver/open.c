@@ -150,8 +150,17 @@ FpOpenRead(PFP_OPEN Open, PUCHAR Buffer, ULONG Length, PULONG BytesRead)
     return status;
 }
 
+static VOID
+FpDescribeModule(_In_ const FP_MODULE *Module, _Out_ fp_adapter_info *Info)
+{
+    RtlCopyMemory(Info->guid, &Module->Guid, sizeof(GUID));
+    Info->luid = Module->BaseMiniportNetLuid.Value;
+    Info->if_index = Module->BaseMiniportIfIndex;
+    Info->medium = (INT32)Module->MediaType;
+}
+
 static NTSTATUS
-FpOpenBind(_Inout_ PFP_OPEN Open, _In_ const fp_bind_req *Request)
+FpOpenBind(_Inout_ PFP_OPEN Open, _In_ const fp_bind_req *Request, _Inout_ fp_adapter_info *Info)
 {
     NTSTATUS status = STATUS_NO_SUCH_DEVICE;
     PLIST_ENTRY entry;
@@ -174,6 +183,7 @@ FpOpenBind(_Inout_ PFP_OPEN Open, _In_ const fp_bind_req *Request)
         ExReleaseSpinLockExclusiveFromDpcLevel(&module->OpensLock);
         Open->Module = module;
         Open->Bound = TRUE;
+        FpDescribeModule(module, Info);
         status = STATUS_SUCCESS;
         break;
     }
@@ -288,10 +298,7 @@ FpListAdapters(_Out_writes_bytes_(sizeof(fp_adapter_list) + Max * sizeof(fp_adap
         }
         total++;
         if (count < Max) {
-            RtlCopyMemory(info[count].guid, &module->Guid, sizeof(GUID));
-            info[count].luid = module->BaseMiniportNetLuid.Value;
-            info[count].if_index = module->BaseMiniportIfIndex;
-            info[count].medium = (INT32)module->MediaType;
+            FpDescribeModule(module, &info[count]);
             count++;
         }
     }
@@ -368,7 +375,10 @@ FpOpenControl(PFP_OPEN Open,
         *BytesReturned = FpListAdapters(Buffer, request.list_max);
         break;
     case FP_IOCTL_BIND:
-        status = FpOpenBind(Open, &request.bind);
+        status = FpOpenBind(Open, &request.bind, (fp_adapter_info *)Buffer);
+        if (NT_SUCCESS(status)) {
+            *BytesReturned = sizeof(fp_adapter_info);
+        }
         break;
     case FP_IOCTL_SET_BPF:
         status = FpOpenSetFilter(Open, Buffer, request.insn_count);

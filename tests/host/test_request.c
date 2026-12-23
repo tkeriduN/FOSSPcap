@@ -47,7 +47,7 @@ test_lengths(void)
 
     only_length(FP_IOCTL_GET_VERSION, 0, 16);
     only_length(FP_IOCTL_LIST_ADAPTERS, 0, 8);
-    only_length(FP_IOCTL_BIND, 16, 0);
+    only_length(FP_IOCTL_BIND, 16, 32);
     only_length(FP_IOCTL_SET_BUFFER, 4, 0);
     only_length(FP_IOCTL_SET_MIN_TO_COPY, 4, 0);
     only_length(FP_IOCTL_SET_EVENT, 8, 0);
@@ -56,6 +56,12 @@ test_lengths(void)
     for (n = 0; n < 16; n++) {
         CHECK_EQ(fp_request_parse(FP_IOCTL_GET_VERSION, NULL, 0, n, &req), FP_REQ_OUT_SMALL);
         CHECK_EQ(fp_request_parse(FP_IOCTL_GET_STATS, NULL, 0, n, &req), FP_REQ_OUT_SMALL);
+    }
+
+    for (n = 0; n < 32; n++) {
+        static const uint8_t guid[16] = {0};
+
+        CHECK_EQ(fp_request_parse(FP_IOCTL_BIND, guid, 16, n, &req), FP_REQ_OUT_SMALL);
     }
 
     /* How many adapters fit. */
@@ -80,7 +86,7 @@ test_values(void)
     uint64_t handle;
     fp_request req;
 
-    CHECK_EQ(fp_request_parse(FP_IOCTL_BIND, guid, 16, 0, &req), FP_REQ_OK);
+    CHECK_EQ(fp_request_parse(FP_IOCTL_BIND, guid, 16, 32, &req), FP_REQ_OK);
     CHECK(memcmp(req.bind.guid, guid, 16) == 0);
 
     /* Buffer size limit; the threshold has none. Input at an odd address. */

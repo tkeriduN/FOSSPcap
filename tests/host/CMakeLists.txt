@@ -14,6 +14,8 @@ fp_add_test(test_bpf test_bpf.c)
 fp_add_test(test_ring test_ring.c)
 fp_add_test(test_capture test_capture.c)
 fp_add_test(test_request test_request.c)
+fp_add_test(test_names test_names.c "${PROJECT_SOURCE_DIR}/packetdll/names.c")
+target_include_directories(test_names PRIVATE "${PROJECT_SOURCE_DIR}/packetdll")
 
 # The fuzz targets: with a built-in pseudo-random driver as a smoke test, and as
 # real libFuzzer targets when the compiler has it.

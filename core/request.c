@@ -36,6 +36,8 @@ fp_request_parse(uint32_t code, const void *in, uint32_t in_len,
     case FP_IOCTL_BIND:
         if (in_len != sizeof(req->bind))
             return FP_REQ_BAD_LENGTH;
+        if (out_len < sizeof(fp_adapter_info))
+            return FP_REQ_OUT_SMALL;
         memcpy(&req->bind, in, sizeof(req->bind));
         return FP_REQ_OK;
 
