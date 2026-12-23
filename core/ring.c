@@ -131,13 +131,20 @@ fp_ring_put(fp_ring *r, const fp_rec_hdr *hdr, fp_read_fn src, void *ctx)
     return FP_RING_OK;
 }
 
+static void
+fp_ring_drop(fp_ring *r, uint32_t total)
+{
+    r->rd = fp_ring_advance(r, r->rd, total);
+    r->used -= total;
+}
+
 uint32_t
-fp_ring_get(fp_ring *r, uint8_t *dst, uint32_t dstlen)
+fp_ring_get(fp_ring *r, uint8_t *dst, uint32_t dstlen, uint32_t budget)
 {
     fp_rec_hdr hdr;
     uint32_t out = 0, total;
 
-    while (r->used != 0) {
+    while (r->used != 0 && out < budget) {
         total = fp_ring_peek(r, &hdr);
         if (total == 0) {
             /* Cannot happen unless memory was corrupted; start afresh. */
@@ -148,8 +155,33 @@ fp_ring_get(fp_ring *r, uint8_t *dst, uint32_t dstlen)
             break;
         fp_ring_read(r, r->rd, dst + out, total);
         out += total;
-        r->rd = fp_ring_advance(r, r->rd, total);
-        r->used -= total;
+        fp_ring_drop(r, total);
     }
     return out;
+}
+
+uint32_t
+fp_ring_get_short(fp_ring *r, uint8_t *dst, uint32_t dstlen)
+{
+    fp_rec_hdr hdr;
+    uint32_t total, room;
+
+    if (dstlen < FP_REC_HDRLEN)
+        return 0;
+    total = fp_ring_peek(r, &hdr);
+    if (total == 0)
+        return 0;
+
+    /* Keep the record size a multiple of the alignment, without padding. */
+    room = (dstlen - FP_REC_HDRLEN) & ~(FP_REC_ALIGN - 1);
+    if (total > FP_REC_HDRLEN + room) {
+        hdr.caplen = room;
+        memcpy(dst, &hdr, FP_REC_HDRLEN);
+        fp_ring_read(r, fp_ring_advance(r, r->rd, FP_REC_HDRLEN), dst + FP_REC_HDRLEN, room);
+        fp_ring_drop(r, total);
+        return FP_REC_HDRLEN + room;
+    }
+    fp_ring_read(r, r->rd, dst, total);
+    fp_ring_drop(r, total);
+    return total;
 }

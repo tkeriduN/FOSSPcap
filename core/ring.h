@@ -58,9 +58,17 @@ int fp_ring_put(fp_ring *r, const fp_rec_hdr *hdr, fp_read_fn src, void *ctx);
 
 /*
  * Moves whole records, oldest first, into 'dst' until the next one would not
- * fit or the ring is empty. Returns the number of bytes written, which is 0 if
- * the ring is empty or 'dstlen' is smaller than the oldest record.
+ * fit, at least 'budget' bytes have been moved or the ring is empty. Returns
+ * the number of bytes written, which is 0 if the ring is empty or 'dstlen' is
+ * smaller than the oldest record.
  */
-uint32_t fp_ring_get(fp_ring *r, uint8_t *dst, uint32_t dstlen);
+uint32_t fp_ring_get(fp_ring *r, uint8_t *dst, uint32_t dstlen, uint32_t budget);
+
+/*
+ * Moves the oldest record into 'dst', shortened to fit: caplen is reduced and
+ * the rest of the record is discarded. Returns the number of bytes written,
+ * which is 0 if the ring is empty or 'dstlen' is less than FP_REC_HDRLEN.
+ */
+uint32_t fp_ring_get_short(fp_ring *r, uint8_t *dst, uint32_t dstlen);
 
 #endif /* FOSSPCAP_CORE_RING_H */

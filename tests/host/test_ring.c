@@ -67,14 +67,14 @@ test_put_get(void)
 
     CHECK_EQ(fp_ring_used(&r), 0);
     CHECK_EQ(fp_ring_next_size(&r), 0);
-    CHECK_EQ(fp_ring_get(&r, out, sizeof(out)), 0);
+    CHECK_EQ(fp_ring_get(&r, out, sizeof(out), UINT32_MAX), 0);
 
     CHECK_EQ(put(&r, data, 5, 1500, 42), FP_RING_OK);
     CHECK_EQ(fp_ring_used(&r), 28);
     CHECK_EQ(fp_ring_next_size(&r), 28);
 
     memset(out, 0xbb, sizeof(out));
-    CHECK_EQ(fp_ring_get(&r, out, sizeof(out)), 28);
+    CHECK_EQ(fp_ring_get(&r, out, sizeof(out), UINT32_MAX), 28);
     memcpy(&hdr, out, sizeof(hdr));
     CHECK_EQ(hdr.tv_sec, 42);
     CHECK_EQ(hdr.caplen, 5);
@@ -90,7 +90,7 @@ test_put_get(void)
 
     /* A record with no data at all. */
     CHECK_EQ(put(&r, data, 0, 60, 1), FP_RING_OK);
-    CHECK_EQ(fp_ring_get(&r, out, sizeof(out)), 20);
+    CHECK_EQ(fp_ring_get(&r, out, sizeof(out), UINT32_MAX), 20);
 }
 
 static void
@@ -112,15 +112,15 @@ test_limits(void)
     CHECK_EQ(fp_ring_used(&r), 64);
 
     /* A destination too small for the oldest record gets nothing. */
-    CHECK_EQ(fp_ring_get(&r, out, 31), 0);
+    CHECK_EQ(fp_ring_get(&r, out, 31, UINT32_MAX), 0);
     CHECK_EQ(fp_ring_used(&r), 64);
 
     /* Room for one record only: the second stays. */
-    CHECK_EQ(fp_ring_get(&r, out, 63), 32);
+    CHECK_EQ(fp_ring_get(&r, out, 63, UINT32_MAX), 32);
     memcpy(&hdr, out, sizeof(hdr));
     CHECK_EQ(hdr.tv_sec, 1);
     CHECK_EQ(fp_ring_used(&r), 32);
-    CHECK_EQ(fp_ring_get(&r, out, 64), 32);
+    CHECK_EQ(fp_ring_get(&r, out, 64, UINT32_MAX), 32);
     memcpy(&hdr, out, sizeof(hdr));
     CHECK_EQ(hdr.tv_sec, 2);
 
@@ -147,7 +147,7 @@ test_limits(void)
     CHECK_EQ(fp_ring_put(&r, &hdr, fp_flat_read, &src), FP_RING_ESRC);
     CHECK_EQ(fp_ring_used(&r), 28);
     CHECK_EQ(put(&r, data, 8, 8, 8), FP_RING_OK);
-    CHECK_EQ(fp_ring_get(&r, out, 64), 56);
+    CHECK_EQ(fp_ring_get(&r, out, 64, UINT32_MAX), 56);
     memcpy(&hdr, out, sizeof(hdr));
     CHECK_EQ(hdr.tv_sec, 7);
     memcpy(&hdr, out + 28, sizeof(hdr));
@@ -157,14 +157,14 @@ test_limits(void)
     fp_rec_hdr_init(&hdr, 0, 0, 0, 0);
     hdr.pad = 0xffff;
     CHECK_EQ(fp_ring_put(&r, &hdr, NULL, NULL), FP_RING_OK);
-    CHECK_EQ(fp_ring_get(&r, out, 64), 20);
+    CHECK_EQ(fp_ring_get(&r, out, 64, UINT32_MAX), 20);
     memcpy(&hdr, out, sizeof(hdr));
     CHECK_EQ(hdr.pad, 0);
 
     /* No buffer: everything is dropped, nothing crashes. */
     fp_ring_init(&r, NULL, 0);
     CHECK_EQ(put(&r, data, 0, 0, 1), FP_RING_FULL);
-    CHECK_EQ(fp_ring_get(&r, out, 64), 0);
+    CHECK_EQ(fp_ring_get(&r, out, 64, UINT32_MAX), 0);
     fp_ring_init(&r, mem, FP_RING_MAX_SIZE + 1);
     CHECK_EQ(put(&r, data, 0, 0, 1), FP_RING_FULL);
 
@@ -173,7 +173,75 @@ test_limits(void)
     CHECK_EQ(put(&r, data, 8, 8, 1), FP_RING_OK);
     fp_ring_reset(&r);
     CHECK_EQ(fp_ring_used(&r), 0);
-    CHECK_EQ(fp_ring_get(&r, out, 64), 0);
+    CHECK_EQ(fp_ring_get(&r, out, 64, UINT32_MAX), 0);
+}
+
+static void
+test_budget(void)
+{
+    static const uint8_t data[12] = {0};
+    uint8_t mem[128], out[128];
+    fp_ring r;
+
+    /* Four 32-byte records. */
+    fp_ring_init(&r, mem, sizeof(mem));
+    CHECK_EQ(put(&r, data, 12, 12, 1), FP_RING_OK);
+    CHECK_EQ(put(&r, data, 12, 12, 2), FP_RING_OK);
+    CHECK_EQ(put(&r, data, 12, 12, 3), FP_RING_OK);
+    CHECK_EQ(put(&r, data, 12, 12, 4), FP_RING_OK);
+
+    /* The budget is checked between records, never splitting one. */
+    CHECK_EQ(fp_ring_get(&r, out, sizeof(out), 0), 0);
+    CHECK_EQ(fp_ring_get(&r, out, sizeof(out), 1), 32);
+    CHECK_EQ(fp_ring_get(&r, out, sizeof(out), 33), 64);
+    CHECK_EQ(fp_ring_get(&r, out, sizeof(out), 32), 32);
+    CHECK_EQ(fp_ring_used(&r), 0);
+}
+
+static void
+test_get_short(void)
+{
+    static const uint8_t data[12] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    uint8_t mem[70], out[64];
+    uint32_t dstlen, want, i;
+    fp_rec_hdr hdr;
+    fp_ring r;
+
+    fp_ring_init(&r, mem, sizeof(mem));
+    CHECK_EQ(fp_ring_get_short(&r, out, sizeof(out)), 0);
+
+    /* Every destination size, at ring positions that keep wrapping around. */
+    for (i = 0; i < 40; i++) {
+        for (dstlen = 0; dstlen <= 40; dstlen++) {
+            CHECK_EQ(put(&r, data, 11, 99, 5), FP_RING_OK);
+            CHECK_EQ(put(&r, data, 5, 5, 6), FP_RING_OK);
+
+            memset(out, 0xcc, sizeof(out));
+            if (dstlen < 20) {
+                CHECK_EQ(fp_ring_get_short(&r, out, dstlen), 0);
+                CHECK_EQ(out[0], 0xcc);
+                CHECK_EQ(fp_ring_used(&r), 60);
+                fp_ring_reset(&r);
+                continue;
+            }
+            want = (dstlen >= 32) ? 32 : dstlen & ~3u;
+            CHECK_EQ(fp_ring_get_short(&r, out, dstlen), want);
+            memcpy(&hdr, out, sizeof(hdr));
+            CHECK_EQ(hdr.tv_sec, 5);
+            CHECK_EQ(hdr.datalen, 99);
+            CHECK_EQ(hdr.hdrlen, 20);
+            CHECK_EQ(hdr.caplen, (want == 32) ? 11 : want - 20);
+            CHECK(memcmp(out + 20, data, hdr.caplen) == 0);
+            CHECK_EQ(out[want], 0xcc);
+
+            /* The whole record is gone and the next one is intact. */
+            CHECK_EQ(fp_ring_used(&r), 28);
+            CHECK_EQ(fp_ring_get(&r, out, sizeof(out), UINT32_MAX), 28);
+            memcpy(&hdr, out, sizeof(hdr));
+            CHECK_EQ(hdr.tv_sec, 6);
+            CHECK(memcmp(out + 20, data, 5) == 0);
+        }
+    }
 }
 
 /*
@@ -240,7 +308,7 @@ stress(uint32_t ring_size, uint64_t seed, unsigned rounds)
                 n += total;
             }
             memset(out, 0xcc, want + 1);
-            got = fp_ring_get(&r, out, want);
+            got = fp_ring_get(&r, out, want, UINT32_MAX);
             CHECK_EQ(got, n);
             CHECK(memcmp(out, model, n) == 0);
             CHECK_EQ(out[got], 0xcc);
@@ -267,6 +335,8 @@ main(void)
     test_record_format();
     test_put_get();
     test_limits();
+    test_budget();
+    test_get_short();
     stress(257, 0x1001, 200000);
     stress(1024, 0x1002, 200000);
     stress(4099, 0x1003, 200000);

@@ -144,7 +144,7 @@ jobs:
           ctest --test-dir build --output-on-failure
 
   fuzz:
-    name: fuzz core (2 minutes)
+    name: fuzz (2 x 2 minutes)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -154,14 +154,16 @@ jobs:
       - name: Build and run libFuzzer
         run: |
           cmake -S . -B build -DCMAKE_C_COMPILER=clang -DFOSSPCAP_HOST_TESTS=ON -DFOSSPCAP_FUZZ=ON
-          cmake --build build -j --target fuzz_core
+          cmake --build build -j --target fuzz_core fuzz_capture
           ./build/tests/host/fuzz_core -max_total_time=120 -max_len=1024
+          ./build/tests/host/fuzz_capture -max_total_time=120 -max_len=4096
 
   scripts:
     name: PowerShell scripts parse
     runs-on: windows-2025-vs2026
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
       - name: Parse every script
         shell: pwsh
         run: |
