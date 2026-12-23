@@ -194,10 +194,13 @@ print_ids(const seen *s)
 }
 
 /*
- * Whether a packet was captured twice. The same packet sent again comes at
- * least a retransmission time-out later, and a second server behind the same
- * address, which some content networks have, picks another sequence number.
+ * Whether a packet was captured twice. Some networks deliver a second copy of
+ * the SYN-ACK, identical and tens of milliseconds later, so the packet alone
+ * does not tell. A driver that sees one packet twice does so within
+ * microseconds.
  */
+#define DUPLICATE_US 5000
+
 static int
 has_duplicate(const seen *s)
 {
@@ -208,7 +211,7 @@ has_duplicate(const seen *s)
             const packet_id *a = &s->ids[i], *b = &s->ids[j];
             long long us = ((long long)b->time.tv_sec - a->time.tv_sec) * 1000000 + b->time.tv_usec - a->time.tv_usec;
 
-            if (a->kind == b->kind && a->seq == b->seq && a->ack == b->ack && us < 50000)
+            if (a->kind == b->kind && a->seq == b->seq && a->ack == b->ack && us < DUPLICATE_US)
                 return 1;
         }
     }
