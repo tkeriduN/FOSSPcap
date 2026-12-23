@@ -182,9 +182,20 @@ jobs:
         with:
           name: vm-package-x64
           path: vm-package
+      # The package does not bring a capture driver of its own.
+      - name: Install Wireshark
+        run: choco install wireshark --no-progress -y
+      # The rule classes that work without a reboot: special pool, IRQL checking,
+      # pool tracking, I/O verification, security, miscellaneous, DDI compliance.
+      - name: Turn on Driver Verifier
+        shell: pwsh
+        run: verifier /dif 1 2 4 5 9 12 18 /now /driver fosspcap.sys
       - name: Install
         shell: pwsh
-        run: .\vm-package\install-dev.ps1 -PackageDir vm-package
+        run: .\vm-package\install-dev.ps1 -PackageDir vm-package -WiresharkDir "$env:ProgramFiles\Wireshark"
+      - name: Show Driver Verifier state
+        shell: pwsh
+        run: verifier /query
       - name: Test and uninstall
         shell: pwsh
         run: .\vm-package\test-m2.ps1 -FuzzSeconds 60 -Uninstall

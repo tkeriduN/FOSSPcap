@@ -101,6 +101,39 @@ function Test-Removal {
     Add-Result $Name ($ready -and $process.ExitCode -eq 0) "ready: $ready, exit code $($process.ExitCode)"
 }
 
+function Get-TargetAdapter {
+    # The network adapter that leads to the target.
+    $address = [System.Net.Dns]::GetHostAddresses($TargetHost) |
+        Where-Object AddressFamily -eq 'InterNetwork' | Select-Object -First 1
+    $route = Find-NetRoute -RemoteIPAddress $address.IPAddressToString | Select-Object -First 1
+    return Get-NetAdapter -InterfaceIndex $route.InterfaceIndex
+}
+
+function Test-Wireshark {
+    # Captures to a file with dumpcap and reads it with tshark.
+    $name = 'live capture with Wireshark''s dumpcap'
+    Write-Line ''
+    Write-Line "== $name ($(Get-Date -Format T))"
+    $file = Join-Path ([System.IO.Path]::GetTempPath()) 'fosspcap-test.pcapng'
+    Remove-Item $file -ErrorAction SilentlyContinue
+    $device = "\Device\NPF_$((Get-TargetAdapter).InterfaceGuid)"
+    $process = Start-Process -FilePath $dumpcap -PassThru -NoNewWindow -ArgumentList '-q', '-i', $device,
+        '-a', 'duration:8', '-w', "`"$file`""
+    $null = $process.Handle
+    Start-Sleep -Seconds 3
+    $null = Wait-Network
+    if (-not $process.WaitForExit(30000)) { $process.Kill(); $process.WaitForExit() }
+    $ErrorActionPreference = 'Continue'
+    $filter = "tcp.flags.syn == 1 && tcp.port == $TargetPort"
+    $lines = @(& (Join-Path $WiresharkDir 'tshark.exe') -r $file -Y $filter 2>&1)
+    $ErrorActionPreference = 'Stop'
+    $lines | ForEach-Object { Write-Line "  $_" }
+    # At least the SYN and the SYN-ACK.
+    $syn = @($lines -match 'SYN')
+    Add-Result $name ($process.ExitCode -eq 0 -and $syn.Count -ge 2) "exit code $($process.ExitCode), $($syn.Count) packets"
+    Remove-Item $file -ErrorAction SilentlyContinue
+}
+
 Set-Content -Path $ReportPath -Value "FOSSPcap M2 report  $(Get-Date -Format s)" -Encoding UTF8
 $os = Get-CimInstance Win32_OperatingSystem
 Write-Line "OS: $($os.Caption) $($os.Version) $($os.OSArchitecture)"
@@ -117,6 +150,7 @@ Invoke-Test 'libpcap findalldevstest' (Join-Path $PSScriptRoot 'x64\findalldevst
 $dumpcap = Join-Path $WiresharkDir 'dumpcap.exe'
 if (Test-Path $dumpcap) {
     Invoke-Test 'dumpcap -D' $dumpcap @('-D')
+    Test-Wireshark
 } else {
     Write-Line "SKIP  dumpcap (not found in $WiresharkDir)"
 }
@@ -125,10 +159,7 @@ Invoke-Test "random requests, $FuzzSeconds s" (Join-Path $PSScriptRoot 'x64\fuzz
 Invoke-Test 'capture after random requests' (Join-Path $PSScriptRoot 'x64\fptest.exe') @($TargetHost, "$TargetPort")
 
 if ($DisableAdapter) {
-    $route = Find-NetRoute -RemoteIPAddress ([System.Net.Dns]::GetHostAddresses($TargetHost) |
-        Where-Object AddressFamily -eq 'InterNetwork' | Select-Object -First 1).IPAddressToString |
-        Select-Object -First 1
-    $adapter = Get-NetAdapter -InterfaceIndex $route.InterfaceIndex
+    $adapter = Get-TargetAdapter
     try {
         Test-Removal "capture while $($adapter.Name) is disabled" { Disable-NetAdapter -Name $adapter.Name -Confirm:$false }
     } finally {
