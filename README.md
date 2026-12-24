@@ -7,13 +7,13 @@ an installer, so that tools such as Wireshark and Nmap can capture and send
 link-layer traffic.
 
 > **Status: pre-alpha, test machines only.** Live capture, promiscuous mode and
-> sending on Ethernet adapters work in the automated tests, but builds are
-> test-signed and there is no installer. Do not install it on a machine you care
-> about.
+> sending on Ethernet adapters, and capturing and sending inside the computer
+> (loopback), work in the automated tests, but builds are test-signed and there is
+> no installer. Do not install it on a machine you care about.
 
 What does not work yet:
 
-- Loopback traffic, and Wi-Fi monitor mode.
+- Wi-Fi monitor mode.
 - Capture without administrator rights.
 - Sending on anything but Ethernet, and OID requests from applications, apart from
   those that Windows itself can answer.
@@ -24,14 +24,29 @@ What does not work yet:
   packets can appear larger than on the wire and outgoing ones without a final
   checksum.
 
+## Loopback
+
+Traffic to `127.0.0.1`, `::1` and the computer's own addresses never reaches a
+network adapter. The adapter `\Device\NPF_Loopback` shows it, through the Windows
+Filtering Platform. Its link type is `DLT_NULL`: four bytes in host byte order, 2
+for IPv4 and 24 for IPv6, and then the IP packet. Packets are sent in the same
+format, and only to addresses of the computer itself.
+
+- Checksums are often missing, because Windows does not calculate them for such
+  packets, and packets can be longer than any network allows.
+- It needs the Windows service *Base Filtering Engine* (BFE), which normally runs.
+- The driver cannot be removed while a program captures here. It goes away when that
+  program is closed.
+
 ## Npcap compatibility
 
 Some programs look for Npcap by name. Wireshark's start page only lists
 interfaces while a service called `npcap` or `npf` is running, and Nmap also needs
 that service and looks for the DLLs in `System32\Npcap`. FOSSPcap uses names of its
 own by default. The development installer's `-NpcapCompat` switch adds a service
-named `npcap`, which does nothing but run, and copies of the DLLs in that folder. It
-refuses to do so if Npcap is installed.
+named `npcap`, which does nothing but run, copies of the DLLs in that folder, and the
+registry values that tell Nmap about loopback. It refuses to do so if Npcap is
+installed.
 
 ## Goals
 
@@ -53,8 +68,8 @@ refuses to do so if Npcap is installed.
 
 | Path | Contents |
 |---|---|
-| `core/` | Portable C shared by the driver and host tests: BPF interpreter and validator, ring buffer, record format, send and packet filter logic |
-| `driver/` | `fosspcap.sys`, an NDIS 6 lightweight filter driver |
+| `core/` | Portable C shared by the driver and host tests: BPF interpreter and validator, ring buffer, record format, send, loopback and packet filter logic |
+| `driver/` | `fosspcap.sys`, an NDIS 6 lightweight filter driver and WFP callout driver |
 | `compat/` | The optional service named `npcap` |
 | `include/` | `Packet32.h`, the SDK header for `Packet.dll`, and the interface between it and the driver |
 | `packetdll/` | `Packet.dll` |

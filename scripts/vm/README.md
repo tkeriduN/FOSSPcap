@@ -30,7 +30,7 @@ virtual machine and take a snapshot before every install.
 The scripts write `fosspcap-vm-report.txt` and `fosspcap-test-report.txt`. Attach
 them when reporting results.
 
-## Milestone 3 checklist (sending, promiscuous mode, compatibility)
+## Checklist for milestones 3 and 4 (sending, promiscuous mode, compatibility, loopback)
 
 GitHub Actions already runs `test-driver.ps1` on Windows Server 2025, with the
 Driver Verifier checks that can be turned on without a reboot. This list is for
@@ -48,13 +48,16 @@ tested here: run the installer by hand and deselect Npcap.
 | 3 | As administrator: `nmap -sn <your network>`, for example `192.168.1.0/24` | Finds the machines that are on, with their MAC addresses |
 | 4 | As administrator: `nmap -sS -O <another machine of yours>` | Lists open ports and guesses the operating system |
 | 5 | Promiscuous mode, see below | As described there |
-| 6 | `verifier /flags 0x020209BB /driver fosspcap.sys`, reboot | The driver loads. The flags are the standard checks and those for compatibility with memory integrity |
-| 7 | `.\test-driver.ps1 -DisableAdapter -FuzzSeconds 600`. This also sends while the adapter is disabled | `ALL PASSED`; the report lists the verifier options |
-| 8 | Repeat steps 3 and 4 | As before |
-| 9 | `.\test-driver.ps1 -Uninstall` | `ALL PASSED` |
-| 10 | `verifier /reset`, reboot | - |
-| 11 | With FOSSPcap **not** installed, turn on Memory integrity (Windows Security > Device security > Core isolation), reboot | Windows starts and `install-dev.ps1 -Uninstall` reports `HVCI running: True`. If not, the VM does not support it: skip step 12 |
-| 12 | Install, reboot, `.\test-driver.ps1` | `ALL PASSED`, and still `HVCI running: True` |
+| 6 | As administrator: `nmap localhost`, `nmap -sS 127.0.0.1`, `nmap -6 -sS ::1` and `nmap -sS <the VM's own address>` | Each lists the open ports of the VM, for example 135 and 445 |
+| 7 | Capture on "Adapter for loopback capture" in Wireshark while step 6 is repeated | The scans are shown, with both questions and answers |
+| 8 | With that capture running: `Restart-Service BFE -Force`, wait ten seconds, `nmap -sS 127.0.0.1`. This turns the Windows firewall off for a moment. If Windows refuses to restart the service, note that and go on | The scan works and is shown in the capture that was already running. Afterwards `Get-Service mpssvc` says `Running`; if not, start it |
+| 9 | `verifier /flags 0x020209BB /driver fosspcap.sys`, reboot | The driver loads. The flags are the standard checks and those for compatibility with memory integrity |
+| 10 | `.\test-driver.ps1 -DisableAdapter -FuzzSeconds 600`. This also sends while the adapter is disabled | `ALL PASSED`; the report lists the verifier options |
+| 11 | Repeat steps 3, 4, 6 and 8 | As before |
+| 12 | `.\test-driver.ps1 -Uninstall` | `ALL PASSED` |
+| 13 | `verifier /reset`, reboot | - |
+| 14 | With FOSSPcap **not** installed, turn on Memory integrity (Windows Security > Device security > Core isolation), reboot | Windows starts and `install-dev.ps1 -Uninstall` reports `HVCI running: True`. If not, the VM does not support it: skip step 15 |
+| 15 | Install, reboot, `.\test-driver.ps1` | `ALL PASSED`, and still `HVCI running: True` |
 
 ### Promiscuous mode
 
