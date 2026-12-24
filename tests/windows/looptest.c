@@ -3,6 +3,8 @@
  * wpcap.dll and an installed driver.
  *
  *   looptest            run the tests
+ *   looptest --hold <event>
+ *                       capture until killed; sets the event when it has begun
  *   looptest --traffic  capture and send, amid traffic, until something is
  *                       written to standard input
  *
@@ -233,17 +235,27 @@ port_of(const address *a)
     return ntohs(((const struct sockaddr_in *)&a->sa)->sin_port);
 }
 
-/* One connection that carries DATA_LEN bytes. */
-static void
-talk(SOCKET s, const address *at)
+/*
+ * One connection that carries DATA_LEN bytes. Returns 0 if Windows has run out
+ * of ports or buffers for it; any other error ends the program.
+ */
+static int
+try_talk(SOCKET s, const address *at)
 {
     static char data[DATA_LEN];
     char buffer[DATA_LEN];
     SOCKET a = socket(at->sa.ss_family, SOCK_STREAM, 0), b;
     int n, done = 0;
 
-    if (a == INVALID_SOCKET || connect(a, (const struct sockaddr *)&at->sa, at->len) != 0)
+    if (a == INVALID_SOCKET || connect(a, (const struct sockaddr *)&at->sa, at->len) != 0) {
+        n = WSAGetLastError();
+        if (n == WSAEADDRINUSE || n == WSAENOBUFS) {
+            closesocket(a);
+            return 0;
+        }
+        printf("      error %d\n", n);
         die("connect", at->name);
+    }
     b = accept(s, NULL, NULL);
     if (b == INVALID_SOCKET || send(a, data, sizeof(data), 0) != sizeof(data))
         die("send", at->name);
@@ -253,6 +265,14 @@ talk(SOCKET s, const address *at)
         die("recv", at->name);
     closesocket(a);
     closesocket(b);
+    return 1;
+}
+
+static void
+talk(SOCKET s, const address *at)
+{
+    if (!try_talk(s, at))
+        die("connect", "out of ports or buffers");
 }
 
 /* ---- Packets of our own ---- */
@@ -635,6 +655,59 @@ test_reopen(const address *where)
     closesocket(s);
 }
 
+/* What the first process that captures sets up must outlive it. */
+static void
+test_first_process(const address *where)
+{
+    char path[MAX_PATH], command[MAX_PATH + 80], event_name[40];
+    PROCESS_INFORMATION child;
+    STARTUPINFOA startup;
+    address at = *where;
+    SOCKET s = listener(&at);
+    seen a = {0};
+    HANDLE event;
+    pcap_t *p;
+    int ready;
+
+    sprintf_s(event_name, sizeof(event_name), "looptest-%lu", GetCurrentProcessId());
+    event = CreateEventA(NULL, TRUE, FALSE, event_name);
+    GetModuleFileNameA(NULL, path, sizeof(path));
+    sprintf_s(command, sizeof(command), "\"%s\" --hold %s", path, event_name);
+    memset(&startup, 0, sizeof(startup));
+    startup.cb = sizeof(startup);
+    if (event == NULL || !CreateProcessA(NULL, command, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &child))
+        die("CreateProcess", command);
+    ready = WaitForSingleObject(event, 10000) == WAIT_OBJECT_0;
+    p = open_device(DEVICE, "tcp[tcpflags] & tcp-syn != 0");
+    TerminateProcess(child.hProcess, 0);
+    WaitForSingleObject(child.hProcess, 10000);
+    Sleep(1000);
+
+    a.family = at.family;
+    a.port = port_of(&at);
+    talk(s, &at);
+    drain(p, &a);
+    check(ready && a.syn == 1 && a.synack == 1, "a capture goes on when the process that was first is killed");
+    pcap_close(p);
+    CloseHandle(child.hThread);
+    CloseHandle(child.hProcess);
+    CloseHandle(event);
+    closesocket(s);
+}
+
+static int
+hold(const char *event_name)
+{
+    HANDLE event = OpenEventA(EVENT_MODIFY_STATE, FALSE, event_name);
+
+    if (event == NULL)
+        die("OpenEvent", event_name);
+    (void)open_device(DEVICE, NULL);
+    SetEvent(event);
+    Sleep(60000);
+    return 1;
+}
+
 static void
 test_many(const address *where)
 {
@@ -674,9 +747,17 @@ traffic_thread(void *param)
 {
     address at = make_address((const char *)param);
     SOCKET s = listener(&at);
+    int done = 0, failed = 0;
 
-    while (!g_stop)
-        talk(s, &at);
+    while (!g_stop) {
+        if (try_talk(s, &at)) {
+            done++;
+        } else {
+            failed++;
+            Sleep(100);
+        }
+    }
+    printf("      %s: %d connections, %d times no port left\n", at.name, done, failed);
     closesocket(s);
     return 0;
 }
@@ -741,8 +822,10 @@ main(int argc, char **argv)
         die("WSAStartup", "failed");
     if (argc == 2 && strcmp(argv[1], "--traffic") == 0)
         return traffic();
+    if (argc == 3 && strcmp(argv[1], "--hold") == 0)
+        return hold(argv[2]);
     if (argc != 1) {
-        printf("usage: looptest [--traffic]\n");
+        printf("usage: looptest [--traffic | --hold <event>]\n");
         return 2;
     }
 
@@ -766,6 +849,7 @@ main(int argc, char **argv)
     if (count == 3)
         test_separate(&where[2]);
     test_reopen(&where[0]);
+    test_first_process(&where[0]);
     for (i = 0; i < count; i++)
         test_many(&where[i]);
     printf("%s\n", (g_failures == 0) ? "all tests passed" : "THERE WERE FAILURES");
