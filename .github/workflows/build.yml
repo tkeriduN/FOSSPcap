@@ -123,6 +123,40 @@ jobs:
           path: ${{ runner.temp }}/sdk
           if-no-files-found: error
 
+  host-tests:
+    name: host tests (${{ matrix.cc }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+
+      # Unit tests, the differential test against libpcap's BPF interpreter and
+      # a fuzz smoke test, all under AddressSanitizer and UBSan.
+      - name: Build and run
+        run: |
+          cmake -S . -B build -DCMAKE_C_COMPILER=${{ matrix.cc }} -DFOSSPCAP_HOST_TESTS=ON
+          cmake --build build -j
+          ctest --test-dir build --output-on-failure
+
+  fuzz:
+    name: fuzz core (2 minutes)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+
+      - name: Build and run libFuzzer
+        run: |
+          cmake -S . -B build -DCMAKE_C_COMPILER=clang -DFOSSPCAP_HOST_TESTS=ON -DFOSSPCAP_FUZZ=ON
+          cmake --build build -j --target fuzz_core
+          ./build/tests/host/fuzz_core -max_total_time=120 -max_len=1024
+
   scripts:
     name: PowerShell scripts parse
     runs-on: windows-2025-vs2026
