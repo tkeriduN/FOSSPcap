@@ -1,8 +1,9 @@
 /*
- * Fuzz target for send queues and the send gate.
+ * Fuzz target for send queues, the send gate and packets inside the computer.
  *
- * The input is walked as a send queue, the way Packet.dll does it, and then
- * used as a list of operations on a gate that is compared with a plain model.
+ * The input is walked as a send queue, the way Packet.dll does it, then used as
+ * a list of operations on a gate that is compared with a plain model, and last
+ * checked as a packet for this computer.
  *
  * See fuzz_core.c for FP_FUZZ_STANDALONE.
  *
@@ -12,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include "loopback.h"
 #include "send.h"
 #include "sendqueue.h"
 
@@ -95,6 +97,26 @@ run_gate(const uint8_t *data, uint32_t size)
     }
 }
 
+static void
+check_loopback(const uint8_t *data, uint32_t size)
+{
+    fp_loop_dest dest;
+    const uint8_t *ip = data + FP_LOOP_HDRLEN;
+
+    if (!fp_loop_check(data, size, &dest))
+        return;
+    REQUIRE(size <= FP_LOOP_MAX_FRAME);
+    if (dest.family == FP_LOOP_IPV4) {
+        REQUIRE(ip[0] >= 0x45 && ip[0] <= 0x4f && ip[2] * 256u + ip[3] == size - FP_LOOP_HDRLEN);
+        REQUIRE(size >= FP_LOOP_HDRLEN + (ip[0] & 15u) * 4);
+        REQUIRE(memcmp(dest.address, ip + 16, 4) == 0 && dest.loopback == (ip[16] == 127));
+    } else {
+        REQUIRE(dest.family == FP_LOOP_IPV6 && ip[0] >> 4 == 6);
+        REQUIRE(size == FP_LOOP_HDRLEN + 40 + ip[4] * 256u + ip[5]);
+        REQUIRE(memcmp(dest.address, ip + 24, 16) == 0);
+    }
+}
+
 int
 LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
@@ -102,6 +124,7 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         return 0;
     walk_queue(data, (uint32_t)size);
     run_gate(data, (uint32_t)size);
+    check_loopback(data, (uint32_t)size);
     return 0;
 }
 
@@ -135,6 +158,16 @@ main(void)
         for (off = 0; size - off >= FP_SENDQ_HDRLEN && rnd(8) != 0; off += FP_SENDQ_HDRLEN + len) {
             len = rnd(size - off - FP_SENDQ_HDRLEN + 1);
             memcpy(buf + off + 8, &len, sizeof(len));
+        }
+        /* And now and then a plausible packet for this computer. */
+        if (size >= 44 && rnd(4) == 0) {
+            memset(buf, 0, 8);
+            buf[0] = (rnd(2) == 0) ? FP_LOOP_IPV4 : FP_LOOP_IPV6;
+            buf[4] = (buf[0] == FP_LOOP_IPV4) ? (uint8_t)(0x40 + rnd(16)) : 0x60;
+            len = size - ((buf[0] == FP_LOOP_IPV4) ? 4 : 44);
+            i = (buf[0] == FP_LOOP_IPV4) ? 6 : 8;
+            buf[i] = (uint8_t)(len >> 8);
+            buf[i + 1] = (uint8_t)len;
         }
         (void)LLVMFuzzerTestOneInput(buf, size);
         free(buf);

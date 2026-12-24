@@ -16,6 +16,7 @@ fp_add_test(test_capture test_capture.c)
 fp_add_test(test_request test_request.c)
 fp_add_test(test_send test_send.c)
 fp_add_test(test_hwfilter test_hwfilter.c)
+fp_add_test(test_loopback test_loopback.c)
 fp_add_test(test_names test_names.c "${PROJECT_SOURCE_DIR}/packetdll/names.c")
 target_include_directories(test_names PRIVATE "${PROJECT_SOURCE_DIR}/packetdll")
 
