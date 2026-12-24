@@ -1,0 +1,33 @@
+// Version resource for fosspcap.sys.
+// SPDX-License-Identifier: BSD-3-Clause
+#include <windows.h>
+#include "../version.h"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION     FOSSPCAP_VERSION_MAJOR, FOSSPCAP_VERSION_MINOR, FOSSPCAP_VERSION_PATCH, 0
+PRODUCTVERSION  FOSSPCAP_VERSION_MAJOR, FOSSPCAP_VERSION_MINOR, FOSSPCAP_VERSION_PATCH, 0
+FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
+FILEFLAGS       0
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_DRV
+FILESUBTYPE     VFT2_DRV_NETWORK
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "FOSSPcap project"
+            VALUE "FileDescription",  "FOSSPcap packet capture filter driver"
+            VALUE "FileVersion",      FOSSPCAP_VERSION_STRING
+            VALUE "InternalName",     "fosspcap.sys"
+            VALUE "LegalCopyright",   "Copyright (c) 2026 Isak Adamssvard and the FOSSPcap contributors. BSD-3-Clause."
+            VALUE "OriginalFilename", "fosspcap.sys"
+            VALUE "ProductName",      "FOSSPcap"
+            VALUE "ProductVersion",   FOSSPCAP_VERSION_STRING
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

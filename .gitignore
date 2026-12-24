@@ -1,0 +1,12 @@
+/build/
+/build-*/
+/packages/
+/sdk/
+*.user
+*.suo
+.vs/
+*.obj
+*.pdb
+*.ilk
+*.tlog
+*.log

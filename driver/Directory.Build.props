@@ -1,0 +1,21 @@
+<Project>
+  <!--
+    Use the Windows SDK and WDK restored from NuGet (see ../packages.config) when
+    they are present. This file lives in driver/ so that only the driver project
+    is affected; the user-mode CMake builds keep the SDK that Visual Studio ships.
+  -->
+  <PropertyGroup>
+    <FpKitVersion>10.0.28000.3231</FpKitVersion>
+    <FpPackages>$(MSBuildThisFileDirectory)..\packages\</FpPackages>
+    <FpWdkX64>$(FpPackages)Microsoft.Windows.WDK.x64.$(FpKitVersion)\build\native\Microsoft.Windows.WDK.x64.props</FpWdkX64>
+    <FpWdkArm64>$(FpPackages)Microsoft.Windows.WDK.arm64.$(FpKitVersion)\build\native\Microsoft.Windows.WDK.arm64.props</FpWdkArm64>
+    <FpSdkX64>$(FpPackages)Microsoft.Windows.SDK.CPP.x64.$(FpKitVersion)\build\native\Microsoft.Windows.SDK.cpp.x64.props</FpSdkX64>
+    <FpSdkArm64>$(FpPackages)Microsoft.Windows.SDK.CPP.arm64.$(FpKitVersion)\build\native\Microsoft.Windows.SDK.cpp.arm64.props</FpSdkArm64>
+    <FpSdk>$(FpPackages)Microsoft.Windows.SDK.CPP.$(FpKitVersion)\build\native\Microsoft.Windows.SDK.cpp.props</FpSdk>
+  </PropertyGroup>
+  <Import Project="$(FpWdkX64)" Condition="'$(Platform)' == 'x64' and Exists('$(FpWdkX64)')" />
+  <Import Project="$(FpWdkArm64)" Condition="'$(Platform)' == 'ARM64' and Exists('$(FpWdkArm64)')" />
+  <Import Project="$(FpSdkX64)" Condition="'$(Platform)' == 'x64' and Exists('$(FpSdkX64)')" />
+  <Import Project="$(FpSdkArm64)" Condition="'$(Platform)' == 'ARM64' and Exists('$(FpSdkArm64)')" />
+  <Import Project="$(FpSdk)" Condition="Exists('$(FpSdk)')" />
+</Project>

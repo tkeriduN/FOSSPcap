@@ -1,0 +1,59 @@
+# Functions that wpcap.dll must export. CI fails if one is missing.
+#
+# First block: the symbols Wireshark resolves as mandatory when it loads
+# wpcap.dll (capture/capture-wpcap.c); without them it treats the library as
+# absent. Second block: the Windows-specific extensions declared in libpcap's
+# pcap/pcap.h that existing applications import.
+
+pcap_lib_version
+pcap_close
+pcap_stats
+pcap_dispatch
+pcap_snapshot
+pcap_datalink
+pcap_setfilter
+pcap_geterr
+pcap_compile
+pcap_compile_nopcap
+pcap_lookupnet
+pcap_open_live
+pcap_open_dead
+pcap_loop
+pcap_freecode
+pcap_findalldevs
+pcap_freealldevs
+pcap_datalink_name_to_val
+pcap_datalink_val_to_name
+pcap_datalink_val_to_description
+pcap_breakloop
+pcap_list_datalinks
+pcap_set_datalink
+pcap_free_datalinks
+bpf_image
+pcap_create
+pcap_set_snaplen
+pcap_set_promisc
+pcap_set_timeout
+pcap_set_buffer_size
+pcap_activate
+pcap_can_set_rfmon
+pcap_set_rfmon
+pcap_statustostr
+pcap_open
+pcap_findalldevs_ex
+pcap_createsrcstr
+
+pcap_setbuff
+pcap_setmode
+pcap_setmintocopy
+pcap_getevent
+pcap_oid_get_request
+pcap_oid_set_request
+pcap_sendqueue_alloc
+pcap_sendqueue_destroy
+pcap_sendqueue_queue
+pcap_sendqueue_transmit
+pcap_stats_ex
+pcap_next_ex
+pcap_sendpacket
+pcap_init
