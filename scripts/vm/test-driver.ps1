@@ -151,6 +151,9 @@ if ($state -ne 'Running') { throw 'Install the driver first, with install-dev.ps
 foreach ($arch in 'x64', 'x86') {
     Invoke-Test "capture, $arch" (Join-Path $PSScriptRoot "$arch\fptest.exe") @($TargetHost, "$TargetPort")
 }
+foreach ($arch in 'x64', 'x86') {
+    Invoke-Test "traffic inside the computer, $arch" (Join-Path $PSScriptRoot "$arch\looptest.exe")
+}
 $compat = Get-CimInstance Win32_Service -Filter "Name='npcap'"
 if ($compat -and $compat.PathName -like '*fosspcap-compat.exe*') {
     Add-Result 'the npcap service is running' ($compat.State -eq 'Running') $compat.State

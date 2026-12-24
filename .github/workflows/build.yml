@@ -132,7 +132,7 @@ jobs:
           $bin = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\sdk\Bin"
           Copy-Item "$env:RUNNER_TEMP\sdk\wpcap.dll" $bin
           Get-ChildItem -Recurse "$env:RUNNER_TEMP\sdk\Lib" -Filter Packet.dll | Copy-Item -Destination $bin
-          foreach ($name in $programs + 'fptest' + 'fuzz_ioctl') {
+          foreach ($name in $programs + 'fptest' + 'looptest' + 'fuzz_ioctl') {
             $exe = Get-ChildItem -Recurse "$env:RUNNER_TEMP\wpcap", "$env:RUNNER_TEMP\tests" -Filter "$name.exe" |
               Select-Object -First 1
             if (-not $exe) { throw "$name.exe was not built" }
