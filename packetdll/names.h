@@ -4,6 +4,8 @@
  *
  * An adapter is called "\Device\NPF_{GUID}". The prefix is inherited from
  * WinPcap; applications expect it and some of them remove it to get at the GUID.
+ * The one for traffic inside the computer is called "\Device\NPF_Loopback",
+ * which is the name that Nmap and Wireshark know.
  *
  * SPDX-License-Identifier: BSD-3-Clause
  * Copyright (c) 2026, Isak Adamssvärd and the FOSSPcap contributors
@@ -31,6 +33,9 @@ int fp_name_copy(const char *name, char *dst, size_t dstsize);
  * and lower case are equivalent.
  */
 int fp_name_to_guid(const char *name, uint8_t guid[16]);
+
+/* Whether this is the adapter for traffic inside the computer. */
+int fp_guid_is_loopback(const uint8_t guid[16]);
 
 /* The canonical name of an adapter. */
 void fp_guid_to_name(const uint8_t guid[16], char name[FP_NAME_SIZE]);

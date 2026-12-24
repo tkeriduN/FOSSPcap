@@ -74,6 +74,9 @@ FpOpenUnbind(PFP_OPEN Open)
         Open->Module = NULL;
     }
     KeReleaseSpinLock(&g_FpModulesLock, irql);
+    if (module == &g_FpLoopback) {
+        FpLoopbackRemoveUser();
+    }
     FpOpenUnlock(Open);
 }
 
@@ -173,12 +176,20 @@ static NTSTATUS
 FpOpenBind(_Inout_ PFP_OPEN Open, _In_ const fp_bind_req *Request, _Inout_ fp_adapter_info *Info)
 {
     NTSTATUS status = STATUS_NO_SUCH_DEVICE;
+    BOOLEAN loopback = (BOOLEAN)RtlEqualMemory(&g_FpLoopback.Guid, Request->guid, sizeof(GUID));
     PLIST_ENTRY entry;
     PFP_MODULE module;
     KIRQL irql;
 
     if (Open->Bound) {
         return STATUS_INVALID_DEVICE_STATE;
+    }
+    if (loopback) {
+        NTSTATUS ready = FpLoopbackAddUser();
+
+        if (!NT_SUCCESS(ready)) {
+            return ready;
+        }
     }
 
     KeAcquireSpinLock(&g_FpModulesLock, &irql);
@@ -198,6 +209,9 @@ FpOpenBind(_Inout_ PFP_OPEN Open, _In_ const fp_bind_req *Request, _Inout_ fp_ad
         break;
     }
     KeReleaseSpinLock(&g_FpModulesLock, irql);
+    if (loopback && !NT_SUCCESS(status)) {
+        FpLoopbackRemoveUser();
+    }
     return status;
 }
 

@@ -57,7 +57,7 @@
       <AdditionalIncludeDirectories>$(MSBuildProjectDirectory)\..;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ResourceCompile>
     <Link>
-      <AdditionalDependencies>$(DDK_LIB_PATH)ndis.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>$(DDK_LIB_PATH)ndis.lib;$(DDK_LIB_PATH)fwpkclnt.lib;$(DDK_LIB_PATH)netio.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <DriverSign>
       <!-- signtool requires an explicit digest algorithm. -->
@@ -76,11 +76,13 @@
     <ClCompile Include="guard.c" />
     <ClCompile Include="inject.c" />
     <ClCompile Include="oid.c" />
+    <ClCompile Include="wfp.c" />
     <!-- Portable core, shared with the host tests. -->
     <ClCompile Include="..\core\bpf.c" />
     <ClCompile Include="..\core\bpf_validate.c" />
     <ClCompile Include="..\core\capture.c" />
     <ClCompile Include="..\core\hwfilter.c" />
+    <ClCompile Include="..\core\loopback.c" />
     <ClCompile Include="..\core\record.c" />
     <ClCompile Include="..\core\request.c" />
     <ClCompile Include="..\core\ring.c" />
@@ -94,6 +96,7 @@
     <ClInclude Include="..\core\capture.h" />
     <ClInclude Include="..\core\fp_port.h" />
     <ClInclude Include="..\core\hwfilter.h" />
+    <ClInclude Include="..\core\loopback.h" />
     <ClInclude Include="..\core\record.h" />
     <ClInclude Include="..\core\request.h" />
     <ClInclude Include="..\core\ring.h" />

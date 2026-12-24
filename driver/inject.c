@@ -11,6 +11,7 @@
  * Copyright (c) 2026, Isak Adamssvärd and the FOSSPcap contributors
  */
 #include "fosspcap.h"
+#include "loopback.h"
 
 /* One frame in progress; the NET_BUFFER points to it. */
 typedef struct _FP_FRAME {
@@ -85,10 +86,12 @@ FpSendEnter(_In_ PFP_OPEN Open, _In_ ULONG Length, _Outptr_result_maybenull_ PFP
     module = Open->Module;
     if (module == NULL) {
         status = Open->Removed ? STATUS_DEVICE_REMOVED : STATUS_INVALID_DEVICE_STATE;
-    } else if (module->MediaType != NdisMedium802_3) {
+    } else if (module != &g_FpLoopback && module->MediaType != NdisMedium802_3) {
         status = STATUS_NOT_SUPPORTED;
     } else {
-        if (fp_send_check(Length, ReadULongNoFence(&module->Mtu)) != FP_SEND_OK) {
+        if ((module == &g_FpLoopback)
+                ? Length > FP_LOOP_MAX_FRAME
+                : fp_send_check(Length, ReadULongNoFence(&module->Mtu)) != FP_SEND_OK) {
             status = STATUS_INVALID_BUFFER_SIZE;
         } else {
             switch (FpGuardEnter(&module->SendGuard)) {
@@ -175,6 +178,11 @@ FpOpenWrite(PFP_OPEN Open, const UCHAR *Data, ULONG Length)
         (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
     }
     if (module == NULL) {
+        KeLeaveCriticalRegion();
+        return status;
+    }
+    if (module == &g_FpLoopback) {
+        status = FpLoopbackSend(Open, Data, Length);
         KeLeaveCriticalRegion();
         return status;
     }

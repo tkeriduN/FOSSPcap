@@ -15,6 +15,12 @@
  */
 static const uint8_t byte_order[16] = { 3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15 };
 
+/* FP_LOOP_ADAPTER_GUID. */
+static const uint8_t loopback_guid[16] = {
+    0xc5, 0x55, 0x68, 0x6a, 0x5e, 0x46, 0x3f, 0x4a, 0xb2, 0x88, 0xaf, 0x40, 0x88, 0xec, 0x4d, 0x60,
+};
+static const char loopback_name[] = "\\Device\\NPF_Loopback";
+
 /* Whether a dash precedes the pair of digits with this number. */
 static int
 dash_before(int pair)
@@ -82,6 +88,10 @@ fp_name_to_guid(const char *name, uint8_t guid[16])
 
     p = skip_prefix(p, "\\device\\");
     p = skip_prefix(p, "npf_");
+    if (p != name && *skip_prefix(p, "loopback") == '\0' && *p != '\0') {
+        memcpy(guid, loopback_guid, sizeof(loopback_guid));
+        return 0;
+    }
     if (*p++ != '{')
         return -1;
     for (pair = 0; pair < 16; pair++) {
@@ -99,6 +109,12 @@ fp_name_to_guid(const char *name, uint8_t guid[16])
     return (p[0] == '}' && p[1] == '\0') ? 0 : -1;
 }
 
+int
+fp_guid_is_loopback(const uint8_t guid[16])
+{
+    return memcmp(guid, loopback_guid, sizeof(loopback_guid)) == 0;
+}
+
 void
 fp_guid_to_name(const uint8_t guid[16], char name[FP_NAME_SIZE])
 {
@@ -108,6 +124,10 @@ fp_guid_to_name(const uint8_t guid[16], char name[FP_NAME_SIZE])
     uint8_t value;
     int pair;
 
+    if (fp_guid_is_loopback(guid)) {
+        memcpy(name, loopback_name, sizeof(loopback_name));
+        return;
+    }
     memcpy(p, prefix, sizeof(prefix) - 1);
     p += sizeof(prefix) - 1;
     for (pair = 0; pair < 16; pair++) {

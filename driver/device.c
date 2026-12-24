@@ -17,8 +17,8 @@ _Dispatch_type_(IRP_MJ_READ)           DRIVER_DISPATCH FpDispatchRead;
 _Dispatch_type_(IRP_MJ_WRITE)          DRIVER_DISPATCH FpDispatchWrite;
 _Dispatch_type_(IRP_MJ_DEVICE_CONTROL) DRIVER_DISPATCH FpDispatchControl;
 
-static PDEVICE_OBJECT g_FpDevice;
-static NDIS_HANDLE    g_FpDeviceHandle;
+PDEVICE_OBJECT     g_FpDevice;
+static NDIS_HANDLE g_FpDeviceHandle;
 
 static NTSTATUS
 FpComplete(_In_ PIRP Irp, _In_ NTSTATUS Status, _In_ ULONG_PTR Information)

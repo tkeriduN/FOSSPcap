@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-3-Clause
  * Copyright (c) 2026, Isak Adamssvärd and the FOSSPcap contributors
  */
+#include "fosspcap/ioctl.h"
 #include "names.h"
 #include "test_util.h"
 
@@ -59,7 +60,6 @@ test_guid(void)
 
     CHECK(parse("", guid) != 0);
     CHECK(parse("1", guid) != 0);
-    CHECK(parse("\\Device\\NPF_Loopback", guid) != 0);
     CHECK(parse("rpcap://\\Device\\NPF_" TEXT_GUID, guid) != 0);
 
     /* Truncated at every position, one character wrong, one too many. */
@@ -75,6 +75,39 @@ test_guid(void)
     bad[sizeof(full) - 1] = 'x';
     bad[sizeof(full)] = '\0';
     CHECK(parse(bad, guid) != 0);
+}
+
+/* The adapter that has a name of its own. */
+static void
+test_loopback(void)
+{
+    static const struct {
+        uint32_t a;
+        uint16_t b, c;
+        uint8_t  d[8];
+    } as_windows = FP_LOOP_ADAPTER_GUID;
+    static const char *const bad[] = {
+        "\\Device\\NPF_", "\\Device\\NPF_Loopbac", "\\Device\\NPF_Loopback2", "\\Device\\NPF_{Loopback}", "Loopback",
+        "\\Device\\", "\\Device\\NPF_\\Device\\NPF_Loopback",
+    };
+    char name[FP_NAME_SIZE];
+    uint8_t guid[16];
+    size_t i;
+
+    CHECK_EQ(sizeof(as_windows), 16);
+    memset(guid, 0, sizeof(guid));
+    CHECK_EQ(parse("\\Device\\NPF_Loopback", guid), 0);
+    CHECK(memcmp(guid, &as_windows, 16) == 0);
+    CHECK(fp_guid_is_loopback(guid));
+    CHECK(!fp_guid_is_loopback(bytes));
+    fp_guid_to_name(guid, name);
+    CHECK(strcmp(name, "\\Device\\NPF_Loopback") == 0);
+
+    memset(guid, 0, sizeof(guid));
+    CHECK_EQ(parse("\\device\\npf_loopback", guid), 0);
+    CHECK(fp_guid_is_loopback(guid));
+    for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+        CHECK(parse(bad[i], guid) != 0);
 }
 
 static void
@@ -135,6 +168,7 @@ int
 main(void)
 {
     test_guid();
+    test_loopback();
     test_copy();
     test_format();
     return fp_test_result("test_names");

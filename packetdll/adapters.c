@@ -115,8 +115,11 @@ PacketGetAdapterNames(PCHAR pStr, PULONG BufferSize)
         }
         for (i = 0; i < list->count; i++) {
             fp_guid_to_name(info[i].guid, entries[i].name);
+            /* What Wireshark shows. Windows calls it a software interface. */
+            if (fp_guid_is_loopback(info[i].guid))
+                strcpy_s(entries[i].desc, sizeof(entries[i].desc), "Adapter for loopback capture");
             /* In the ANSI code page, as WinPcap did it. */
-            if (!get_if_row(info[i].luid, &row) ||
+            else if (!get_if_row(info[i].luid, &row) ||
                 WideCharToMultiByte(CP_ACP, 0, row.Description, -1, entries[i].desc,
                                     (int)sizeof(entries[i].desc), NULL, NULL) == 0)
                 entries[i].desc[0] = '\0';
@@ -191,9 +194,15 @@ PacketGetNetInfoEx(PCHAR AdapterName, npf_if_addr *buffer, PLONG NEntries)
     }
     room = *NEntries;
     *NEntries = 0;
-    if (fp_name_copy(AdapterName, name, sizeof(name)) != 0 ||
-        fp_name_to_guid(name, (uint8_t *)&guid) != 0 ||
-        ConvertInterfaceGuidToLuid(&guid, &luid) != NO_ERROR) {
+    if (fp_name_copy(AdapterName, name, sizeof(name)) != 0 || fp_name_to_guid(name, (uint8_t *)&guid) != 0) {
+        SetLastError(ERROR_BAD_UNIT);
+        return FALSE;
+    }
+    if (fp_guid_is_loopback((const uint8_t *)&guid)) {
+        /* The GUID is ours; the interface with the addresses is the system's. */
+        luid.Value = 0;
+        luid.Info.IfType = IF_TYPE_SOFTWARE_LOOPBACK;
+    } else if (ConvertInterfaceGuidToLuid(&guid, &luid) != NO_ERROR) {
         SetLastError(ERROR_BAD_UNIT);
         return FALSE;
     }
@@ -271,6 +280,12 @@ fp_oid_query(const fp_adapter_info *info, PPACKET_OID_DATA oid)
     case OID_GEN_PHYSICAL_MEDIUM:
     case OID_GEN_PHYSICAL_MEDIUM_EX:
         value = (ULONG)row.PhysicalMediumType;
+        return oid_reply(oid, &value, sizeof(value));
+
+    case OID_GEN_MAXIMUM_TOTAL_SIZE:
+        if (info->medium != FP_MEDIUM_NULL)
+            break;
+        value = 65550;
         return oid_reply(oid, &value, sizeof(value));
 
     case OID_GEN_LINK_SPEED:

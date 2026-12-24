@@ -7,6 +7,7 @@
  * Copyright (c) 2026, Isak Adamssvärd and the FOSSPcap contributors
  */
 #include "fosspcap.h"
+#include "loopback.h"
 
 /* Position in the MDL chain of one NET_BUFFER. */
 typedef struct _FP_CURSOR {
@@ -99,9 +100,11 @@ FpIsExcess(_In_ PFP_MODULE Module, _In_ PNET_BUFFER NetBuffer)
                      fp_hwf_is_foreign(destination, Module->Mac));
 }
 
+/* 'Family' is 0 for a packet with a link-layer header of its own. */
 static VOID
 FpCaptureNetBuffer(_In_ PFP_MODULE Module,
                    _In_ PNET_BUFFER NetBuffer,
+                   _In_ UINT32 Family,
                    _In_ LONG Seconds,
                    _In_ LONG Microseconds,
                    _In_ BOOLEAN Excess,
@@ -110,6 +113,7 @@ FpCaptureNetBuffer(_In_ PFP_MODULE Module,
     ULONG length = NET_BUFFER_DATA_LENGTH(NetBuffer);
     ULONG available = 0;
     FP_CURSOR cursor;
+    fp_loop_src source;
     fp_bpf_pkt pkt;
     PLIST_ENTRY entry;
     PFP_OPEN open;
@@ -127,6 +131,9 @@ FpCaptureNetBuffer(_In_ PFP_MODULE Module,
         if (pkt.head != NULL) {
             pkt.head_len = min(available, length);
         }
+    }
+    if (Family != 0) {
+        fp_loop_wrap(&pkt, Family, &source);
     }
 
     for (entry = Module->Opens.Flink; entry != &Module->Opens; entry = entry->Flink) {
@@ -146,16 +153,26 @@ FpCaptureNetBuffer(_In_ PFP_MODULE Module,
     }
 }
 
+static VOID
+FpCaptureTime(_Out_ PLONG Seconds, _Out_ PLONG Microseconds)
+{
+    /* 1601-01-01 to 1970-01-01 in units of 100 ns. */
+    static const LONGLONG epoch = 116444736000000000LL;
+    LARGE_INTEGER now;
+
+    KeQuerySystemTimePrecise(&now);
+    now.QuadPart -= epoch;
+    *Seconds = (LONG)(now.QuadPart / 10000000);
+    *Microseconds = (LONG)((now.QuadPart % 10000000) / 10);
+}
+
 /* Sender is the handle that sends the packets, if they are our own. */
 _Use_decl_annotations_
 VOID
 FpCapture(PFP_MODULE Module, PNET_BUFFER_LIST NetBufferLists, BOOLEAN Receive, const FP_OPEN *Sender)
 {
-    /* 1601-01-01 to 1970-01-01 in units of 100 ns. */
-    static const LONGLONG epoch = 116444736000000000LL;
     PNET_BUFFER_LIST nbl;
     PNET_BUFFER nb;
-    LARGE_INTEGER now;
     LONG seconds, microseconds;
     BOOLEAN sift = Receive && ReadNoFence(&Module->Sift) != 0;
     KIRQL irql;
@@ -165,11 +182,7 @@ FpCapture(PFP_MODULE Module, PNET_BUFFER_LIST NetBufferLists, BOOLEAN Receive, c
         return;
     }
 
-    KeQuerySystemTimePrecise(&now);
-    now.QuadPart -= epoch;
-    seconds = (LONG)(now.QuadPart / 10000000);
-    microseconds = (LONG)((now.QuadPart % 10000000) / 10);
-
+    FpCaptureTime(&seconds, &microseconds);
     irql = ExAcquireSpinLockShared(&Module->OpensLock);
     for (nbl = NetBufferLists; nbl != NULL; nbl = NET_BUFFER_LIST_NEXT_NBL(nbl)) {
         /* NDIS loops some sends back; those were captured on the way down. */
@@ -177,10 +190,26 @@ FpCapture(PFP_MODULE Module, PNET_BUFFER_LIST NetBufferLists, BOOLEAN Receive, c
             continue;
         }
         for (nb = NET_BUFFER_LIST_FIRST_NB(nbl); nb != NULL; nb = NET_BUFFER_NEXT_NB(nb)) {
-            FpCaptureNetBuffer(Module, nb, seconds, microseconds, sift && FpIsExcess(Module, nb), Sender);
+            FpCaptureNetBuffer(Module, nb, 0, seconds, microseconds, sift && FpIsExcess(Module, nb), Sender);
         }
     }
     ExReleaseSpinLockShared(&Module->OpensLock, irql);
+}
+
+_Use_decl_annotations_
+VOID
+FpCaptureLoopback(PNET_BUFFER_LIST NetBufferList, UINT32 Family, const FP_OPEN *Sender)
+{
+    PNET_BUFFER nb;
+    LONG seconds, microseconds;
+    KIRQL irql;
+
+    FpCaptureTime(&seconds, &microseconds);
+    irql = ExAcquireSpinLockShared(&g_FpLoopback.OpensLock);
+    for (nb = NET_BUFFER_LIST_FIRST_NB(NetBufferList); nb != NULL; nb = NET_BUFFER_NEXT_NB(nb)) {
+        FpCaptureNetBuffer(&g_FpLoopback, nb, Family, seconds, microseconds, FALSE, Sender);
+    }
+    ExReleaseSpinLockShared(&g_FpLoopback.OpensLock, irql);
 }
 
 _Use_decl_annotations_

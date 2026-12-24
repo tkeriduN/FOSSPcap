@@ -30,6 +30,7 @@
  * Locks, in the order in which they may be acquired:
  *
  *   1. FP_OPEN.RequestLock serialises control requests and reads on one handle
+ *      (wfp.c has a lock of its own that comes between 1 and 2)
  *   2. g_FpModulesLock     the list of modules and every FP_OPEN.Module
  *   3. FP_MODULE.OpensLock the list of handles bound to a module
  *   4. FP_OPEN.Lock        the capture state of one handle
@@ -116,6 +117,8 @@ typedef struct _FP_OPEN {
 extern NDIS_HANDLE g_FpFilterDriver;
 extern LIST_ENTRY  g_FpModules;
 extern KSPIN_LOCK  g_FpModulesLock;
+extern PDEVICE_OBJECT g_FpDevice;   /* the control device */
+extern FP_MODULE   g_FpLoopback;    /* traffic inside the computer; not attached to NDIS */
 
 /* driver.c: zeroed, non-executable, nonpaged memory. */
 _IRQL_requires_max_(DISPATCH_LEVEL)
@@ -189,6 +192,10 @@ VOID FpCapture(_In_ PFP_MODULE Module,
                _In_ BOOLEAN Receive,
                _In_opt_ const FP_OPEN *Sender);
 
+/* The packets start with an IP header, and are captured with 'Family' in front of it. */
+_IRQL_requires_max_(DISPATCH_LEVEL)
+VOID FpCaptureLoopback(_In_ PNET_BUFFER_LIST NetBufferList, _In_ UINT32 Family, _In_opt_ const FP_OPEN *Sender);
+
 FILTER_SEND_NET_BUFFER_LISTS    FpSendNetBufferLists;
 FILTER_RECEIVE_NET_BUFFER_LISTS FpReceiveNetBufferLists;
 
@@ -208,6 +215,24 @@ _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS FpOpenWrite(_In_ PFP_OPEN Open, _In_reads_bytes_(Length) const UCHAR *Data, _In_ ULONG Length);
 
 FILTER_SEND_NET_BUFFER_LISTS_COMPLETE FpSendNetBufferListsComplete;
+
+/* wfp.c: traffic inside the computer. */
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID FpLoopbackInit(VOID);
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID FpLoopbackDelete(VOID);
+
+/* A handle is about to be bound to g_FpLoopback, or no longer is. */
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS FpLoopbackAddUser(VOID);
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID FpLoopbackRemoveUser(VOID);
+
+/* Sends one packet. The caller is in the SendGuard, and this takes care of leaving it. */
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS FpLoopbackSend(_In_ PFP_OPEN Open, _In_reads_bytes_(Length) const UCHAR *Data, _In_ ULONG Length);
 
 /* oid.c: OID requests and promiscuous mode. */
 _IRQL_requires_(PASSIVE_LEVEL)

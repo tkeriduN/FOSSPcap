@@ -381,7 +381,8 @@ PacketGetNetType(LPADAPTER AdapterObject, NetType *type)
 /*
  * Only promiscuous mode makes a difference: a capture always sees everything
  * that the computer itself receives and sends. ERROR_NOT_SUPPORTED, if the
- * adapter refuses, makes libpcap carry on without it.
+ * adapter refuses, makes libpcap carry on without it. For traffic inside the
+ * computer it is accepted and means nothing.
  */
 BOOLEAN
 PacketSetHwFilter(LPADAPTER AdapterObject, ULONG Filter)
@@ -408,8 +409,11 @@ PacketRequest(LPADAPTER AdapterObject, BOOLEAN Set, PPACKET_OID_DATA OidData)
 BOOLEAN
 PacketIsLoopbackAdapter(PCHAR AdapterName)
 {
-    UNREFERENCED_PARAMETER(AdapterName);
-    return FALSE;
+    char name[ADAPTER_NAME_LENGTH];
+    uint8_t guid[16];
+
+    return (BOOLEAN)(AdapterName != NULL && fp_name_copy(AdapterName, name, sizeof(name)) == 0 &&
+                     fp_name_to_guid(name, guid) == 0 && fp_guid_is_loopback(guid));
 }
 
 int

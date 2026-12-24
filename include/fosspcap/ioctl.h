@@ -13,6 +13,9 @@
  * Each WriteFile() sends one Ethernet frame, given without its FCS. The driver
  * has copied the frame when the write returns, but it may not have been sent yet.
  *
+ * One adapter stands for the traffic inside the computer. Its packets, captured
+ * or sent, are IP packets with four bytes in front of them, see core/loopback.h.
+ *
  * Every structure has the same layout in 32-bit and 64-bit processes: only
  * fixed-width members, naturally aligned, and no pointers.
  *
@@ -24,7 +27,7 @@
 
 #include "fp_port.h"
 
-#define FP_ABI_VERSION 2u
+#define FP_ABI_VERSION 3u
 
 /* Names of the control device in the kernel, and as opened by Packet.dll. */
 #define FP_DEVICE_NAME  L"\\Device\\FOSSPcap"
@@ -56,6 +59,11 @@
 /* Whether a handle captures the frames that it sends itself; it does by default. */
 #define FP_LOOPBACK_OFF 0u
 #define FP_LOOPBACK_ON  1u
+
+/* The adapter for traffic inside the computer: its GUID, as an initialiser, and medium. */
+#define FP_LOOP_ADAPTER_GUID \
+    { 0x6a6855c5, 0x465e, 0x4a3f, { 0xb2, 0x88, 0xaf, 0x40, 0x88, 0xec, 0x4d, 0x60 } }
+#define FP_MEDIUM_NULL (-1)
 
 /* Largest capture buffer that one handle may ask for. */
 #define FP_MAX_BUFFER_SIZE 0x10000000u /* 256 MiB */

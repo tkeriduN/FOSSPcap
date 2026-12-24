@@ -63,6 +63,7 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 
     InitializeListHead(&g_FpModules);
     KeInitializeSpinLock(&g_FpModulesLock);
+    FpLoopbackInit();
 
     NdisZeroMemory(&chars, sizeof(chars));
     chars.Header.Type = NDIS_OBJECT_TYPE_FILTER_DRIVER_CHARACTERISTICS;
@@ -115,6 +116,7 @@ FpUnload(PDRIVER_OBJECT DriverObject)
     UNREFERENCED_PARAMETER(DriverObject);
 
     /* The I/O manager does not unload a driver while handles are open. */
+    FpLoopbackDelete();
     FpDeviceDelete();
 
     /* This detaches every module that is still attached. */

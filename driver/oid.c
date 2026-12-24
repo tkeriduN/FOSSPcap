@@ -425,6 +425,11 @@ FpOpenSetPromiscuous(PFP_OPEN Open, BOOLEAN Enable)
     /* The module stays in place while this lock is held, and then while the guard is. */
     KeAcquireSpinLock(&g_FpModulesLock, &irql);
     module = Open->Module;
+    if (module == &g_FpLoopback) {
+        /* Everything there is to see is for this computer. */
+        KeReleaseSpinLock(&g_FpModulesLock, irql);
+        return STATUS_SUCCESS;
+    }
     if (module != NULL && FpGuardEnter(&module->OidGuard) != FP_GATE_ENTERED) {
         module = NULL;
     }
