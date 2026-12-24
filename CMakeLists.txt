@@ -49,14 +49,18 @@ add_library(fosspcap_core STATIC
     core/bpf.c
     core/bpf_validate.c
     core/capture.c
+    core/hwfilter.c
     core/record.c
     core/request.c
-    core/ring.c)
+    core/ring.c
+    core/send.c
+    core/sendqueue.c)
 target_include_directories(fosspcap_core PUBLIC core include)
 fp_set_warnings(fosspcap_core)
 
 if(WIN32)
     add_subdirectory(packetdll)
+    add_subdirectory(compat)
 endif()
 
 if(FOSSPCAP_HOST_TESTS)

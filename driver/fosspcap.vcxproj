@@ -73,13 +73,18 @@
     <ClCompile Include="device.c" />
     <ClCompile Include="open.c" />
     <ClCompile Include="recv.c" />
+    <ClCompile Include="guard.c" />
+    <ClCompile Include="inject.c" />
+    <ClCompile Include="oid.c" />
     <!-- Portable core, shared with the host tests. -->
     <ClCompile Include="..\core\bpf.c" />
     <ClCompile Include="..\core\bpf_validate.c" />
     <ClCompile Include="..\core\capture.c" />
+    <ClCompile Include="..\core\hwfilter.c" />
     <ClCompile Include="..\core\record.c" />
     <ClCompile Include="..\core\request.c" />
     <ClCompile Include="..\core\ring.c" />
+    <ClCompile Include="..\core\send.c" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="fosspcap.h" />
@@ -88,9 +93,11 @@
     <ClInclude Include="..\core\bpf.h" />
     <ClInclude Include="..\core\capture.h" />
     <ClInclude Include="..\core\fp_port.h" />
+    <ClInclude Include="..\core\hwfilter.h" />
     <ClInclude Include="..\core\record.h" />
     <ClInclude Include="..\core\request.h" />
     <ClInclude Include="..\core\ring.h" />
+    <ClInclude Include="..\core\send.h" />
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="fosspcap.rc" />

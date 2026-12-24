@@ -1,12 +1,16 @@
 <#
 .SYNOPSIS
-    Tests an installed FOSSPcap development build: capture through wpcap.dll and
-    random requests to the driver.
+    Tests an installed FOSSPcap development build: capturing and sending through
+    wpcap.dll and random requests to the driver.
 
 .DESCRIPTION
     FOR TEST MACHINES ONLY. Run it from the extracted "vm-package-x64" artifact
     after install-dev.ps1, in an elevated PowerShell. The tests make TCP
     connections to -TargetHost.
+
+    The tests also send an ARP request to the next hop and a few thousand small
+    frames to an invented address. Random frames are only sent if -SendAdapter
+    names an adapter for them; use one that leads to no network.
 
     -DisableAdapter also disables the network adapter during a capture and
     enables it again. -Uninstall ends by removing the driver during a capture.
@@ -17,17 +21,18 @@
     SPDX-License-Identifier: BSD-3-Clause
 
 .EXAMPLE
-    .\test-m2.ps1 -DisableAdapter -FuzzSeconds 600
+    .\test-driver.ps1 -DisableAdapter -FuzzSeconds 600
 #>
 [CmdletBinding()]
 param(
     [string]$TargetHost = 'www.msftconnecttest.com',
     [int]$TargetPort = 80,
     [int]$FuzzSeconds = 60,
+    [string]$SendAdapter,
     [switch]$DisableAdapter,
     [switch]$Uninstall,
     [string]$WiresharkDir = (Join-Path $env:ProgramFiles 'Wireshark'),
-    [string]$ReportPath = (Join-Path (Get-Location) 'fosspcap-m2-report.txt')
+    [string]$ReportPath = (Join-Path (Get-Location) 'fosspcap-test-report.txt')
 )
 
 Set-StrictMode -Version Latest
@@ -135,7 +140,7 @@ function Test-Wireshark {
     Remove-Item $file -ErrorAction SilentlyContinue
 }
 
-Set-Content -Path $ReportPath -Value "FOSSPcap M2 report  $(Get-Date -Format s)" -Encoding UTF8
+Set-Content -Path $ReportPath -Value "FOSSPcap test report  $(Get-Date -Format s)" -Encoding UTF8
 $os = Get-CimInstance Win32_OperatingSystem
 Write-Line "OS: $($os.Caption) $($os.Version) $($os.OSArchitecture)"
 $service = Get-CimInstance Win32_SystemDriver -Filter "Name='fosspcap'"
@@ -146,6 +151,25 @@ if ($state -ne 'Running') { throw 'Install the driver first, with install-dev.ps
 foreach ($arch in 'x64', 'x86') {
     Invoke-Test "capture, $arch" (Join-Path $PSScriptRoot "$arch\fptest.exe") @($TargetHost, "$TargetPort")
 }
+$compat = Get-CimInstance Win32_Service -Filter "Name='npcap'"
+if ($compat -and $compat.PathName -like '*fosspcap-compat.exe*') {
+    Add-Result 'the npcap service is running' ($compat.State -eq 'Running') $compat.State
+    # Programs for Npcap add these folders to their search path.
+    foreach ($arch in @{ x64 = 'System32' }, @{ x86 = 'SysWOW64' }) {
+        $name = [string]@($arch.Keys)[0]
+        $folder = Join-Path $env:SystemRoot "$($arch[$name])\Npcap"
+        $alone = New-Item -ItemType Directory (Join-Path ([IO.Path]::GetTempPath()) "fosspcap-$name") -Force
+        Copy-Item (Join-Path $PSScriptRoot "$name\fptest.exe") $alone
+        $path = $env:PATH
+        $env:PATH = "$folder;$path"
+        Invoke-Test "capture with the DLLs in $folder" (Join-Path $alone 'fptest.exe') @($TargetHost, "$TargetPort")
+        $env:PATH = $path
+        Remove-Item $alone -Recurse
+    }
+} else {
+    Write-Line 'SKIP  Npcap compatibility (not installed)'
+}
+
 Invoke-Test 'libpcap findalldevstest' (Join-Path $PSScriptRoot 'x64\findalldevstest.exe')
 
 $dumpcap = Join-Path $WiresharkDir 'dumpcap.exe'
@@ -156,7 +180,13 @@ if (Test-Path $dumpcap) {
     Write-Line "SKIP  dumpcap (not found in $WiresharkDir)"
 }
 
-Invoke-Test "random requests, $FuzzSeconds s" (Join-Path $PSScriptRoot 'x64\fuzz_ioctl.exe') @("$FuzzSeconds")
+$fuzz = @("$FuzzSeconds")
+if ($SendAdapter) {
+    $fuzz += (Get-NetAdapter -Name $SendAdapter).InterfaceGuid
+} else {
+    Write-Line 'SKIP  random frames (no -SendAdapter)'
+}
+Invoke-Test "random requests, $FuzzSeconds s" (Join-Path $PSScriptRoot 'x64\fuzz_ioctl.exe') $fuzz
 Invoke-Test 'capture after random requests' (Join-Path $PSScriptRoot 'x64\fptest.exe') @($TargetHost, "$TargetPort")
 
 Write-Line ''
@@ -168,7 +198,7 @@ $ErrorActionPreference = 'Stop'
 if ($DisableAdapter) {
     $adapter = Get-TargetAdapter
     try {
-        Test-Removal "capture while $($adapter.Name) is disabled" { Disable-NetAdapter -Name $adapter.Name -Confirm:$false }
+        Test-Removal "capture and send while $($adapter.Name) is disabled" { Disable-NetAdapter -Name $adapter.Name -Confirm:$false }
     } finally {
         Enable-NetAdapter -Name $adapter.Name -Confirm:$false
     }
@@ -177,7 +207,11 @@ if ($DisableAdapter) {
 }
 
 if ($Uninstall) {
-    Test-Removal 'capture while the driver is uninstalled' {
+    # The capture is in promiscuous mode. Windows may not know about it, though.
+    $adapterName = (Get-TargetAdapter).Name
+    $before = (Get-NetAdapter -Name $adapterName).PromiscuousMode
+    Test-Removal 'capture and send while the driver is uninstalled' {
+        Write-Line "  promiscuous mode according to Windows: $before, during the capture $((Get-NetAdapter -Name $adapterName).PromiscuousMode)"
         & (Join-Path $PSScriptRoot 'install-dev.ps1') -Uninstall -WiresharkDir $WiresharkDir
     }
     $left = Get-CimInstance Win32_SystemDriver -Filter "Name='fosspcap'"
@@ -187,8 +221,14 @@ if ($Uninstall) {
         $thumbprint = [Security.Cryptography.X509Certificates.X509Certificate2]::new($_.FullName).Thumbprint
         Get-ChildItem Cert:\LocalMachine\Root, Cert:\LocalMachine\TrustedPublisher | Where-Object Thumbprint -eq $thumbprint
     }) + @(Get-ChildItem (Join-Path $WiresharkDir 'fosspcap-files.txt') -ErrorAction SilentlyContinue)
-    Add-Result 'no certificate or Wireshark files are left' ($leftovers.Count -eq 0) "$($leftovers.Count) left"
+    if ($compat -and $compat.PathName -like '*fosspcap-compat.exe*') {
+        $leftovers += @(Get-Service npcap -ErrorAction SilentlyContinue)
+        $leftovers += @(Get-Item "$env:SystemRoot\System32\Npcap", "$env:SystemRoot\SysWOW64\Npcap" -ErrorAction SilentlyContinue)
+    }
+    Add-Result 'no certificate, service or DLLs are left' ($leftovers.Count -eq 0) "$($leftovers.Count) left"
     Add-Result 'the network works after uninstalling' (Wait-Network) 'no connection'
+    $after = (Get-NetAdapter -Name $adapterName).PromiscuousMode
+    Add-Result 'promiscuous mode is as before' ($after -eq $before) "before: $before, after: $after"
 }
 
 $dumps = @(Get-ChildItem "$env:SystemRoot\Minidump", "$env:SystemRoot\MEMORY.DMP" -ErrorAction SilentlyContinue)

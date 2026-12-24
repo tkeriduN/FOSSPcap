@@ -10,6 +10,9 @@
  * A read returns whole records (see core/record.h) and never waits: the client
  * waits on the event it registered with FP_IOCTL_SET_EVENT.
  *
+ * Each WriteFile() sends one Ethernet frame, given without its FCS. The driver
+ * has copied the frame when the write returns, but it may not have been sent yet.
+ *
  * Every structure has the same layout in 32-bit and 64-bit processes: only
  * fixed-width members, naturally aligned, and no pointers.
  *
@@ -21,7 +24,7 @@
 
 #include "fp_port.h"
 
-#define FP_ABI_VERSION 1u
+#define FP_ABI_VERSION 2u
 
 /* Names of the control device in the kernel, and as opened by Packet.dll. */
 #define FP_DEVICE_NAME  L"\\Device\\FOSSPcap"
@@ -47,6 +50,12 @@
 #define FP_IOCTL_SET_MIN_TO_COPY FP_CTL(0x805u, FP_ACCESS_READ) /* in: fp_u32_req, bytes */
 #define FP_IOCTL_SET_EVENT       FP_CTL(0x806u, FP_ACCESS_READ) /* in: fp_event_req */
 #define FP_IOCTL_GET_STATS       FP_CTL(0x807u, FP_ACCESS_READ) /* out: fp_stats */
+#define FP_IOCTL_SET_LOOPBACK    FP_CTL(0x808u, FP_ACCESS_READ) /* in: fp_u32_req, FP_LOOPBACK_* */
+#define FP_IOCTL_SET_PROMISCUOUS FP_CTL(0x809u, FP_ACCESS_READ) /* in: fp_u32_req, 0 or 1 */
+
+/* Whether a handle captures the frames that it sends itself; it does by default. */
+#define FP_LOOPBACK_OFF 0u
+#define FP_LOOPBACK_ON  1u
 
 /* Largest capture buffer that one handle may ask for. */
 #define FP_MAX_BUFFER_SIZE 0x10000000u /* 256 MiB */

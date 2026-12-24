@@ -93,6 +93,8 @@ typedef struct NetType
 /* Definitions shared with libpcap; skipped when <pcap/bpf.h> came first. */
 #ifndef BPF_MAJOR_VERSION
 
+#ifndef lib_pcap_bpf_h /* newer versions of <pcap/bpf.h> define only these two */
+
 struct bpf_program
 {
 	UINT bf_len;                /* number of instructions */
@@ -106,6 +108,8 @@ struct bpf_insn
 	UCHAR jf;    /* jump if false */
 	int k;       /* generic operand */
 };
+
+#endif /* lib_pcap_bpf_h */
 
 struct bpf_stat
 {

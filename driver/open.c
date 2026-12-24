@@ -1,5 +1,6 @@
 /*
- * Handles to the control device: binding, configuration and reads.
+ * Handles to the control device: binding, configuration and reads. Writes are
+ * in inject.c.
  *
  * See fosspcap.h for the locking rules.
  *
@@ -55,6 +56,14 @@ FpOpenUnbind(PFP_OPEN Open)
     PFP_MODULE module;
     KIRQL irql;
 
+    /*
+     * Requests that are still on their way must not undo any of this, so they
+     * are refused from now on.
+     */
+    FpOpenLock(Open);
+    Open->Closed = TRUE;
+    (VOID)FpOpenSetPromiscuous(Open, FALSE);
+
     KeAcquireSpinLock(&g_FpModulesLock, &irql);
     module = Open->Module;
     if (module != NULL) {
@@ -65,6 +74,7 @@ FpOpenUnbind(PFP_OPEN Open)
         Open->Module = NULL;
     }
     KeReleaseSpinLock(&g_FpModulesLock, irql);
+    FpOpenUnlock(Open);
 }
 
 _Use_decl_annotations_
@@ -367,6 +377,10 @@ FpOpenControl(PFP_OPEN Open,
     }
 
     FpOpenLock(Open);
+    if (Open->Closed) {
+        FpOpenUnlock(Open);
+        return STATUS_FILE_CLOSED;
+    }
     switch (Code) {
     case FP_IOCTL_GET_VERSION:
         *BytesReturned = FpGetVersion(Buffer);
@@ -396,6 +410,14 @@ FpOpenControl(PFP_OPEN Open,
         break;
     case FP_IOCTL_SET_EVENT:
         status = FpOpenSetEvent(Open, request.event, RequestorMode);
+        break;
+    case FP_IOCTL_SET_LOOPBACK:
+        KeAcquireSpinLock(&Open->Lock, &irql);
+        Open->SkipOwn = (request.value == FP_LOOPBACK_OFF);
+        KeReleaseSpinLock(&Open->Lock, irql);
+        break;
+    case FP_IOCTL_SET_PROMISCUOUS:
+        status = FpOpenSetPromiscuous(Open, (BOOLEAN)(request.value != 0));
         break;
     case FP_IOCTL_GET_STATS:
         *BytesReturned = FpOpenGetStats(Open, Buffer);

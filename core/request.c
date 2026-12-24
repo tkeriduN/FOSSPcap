@@ -51,10 +51,14 @@ fp_request_parse(uint32_t code, const void *in, uint32_t in_len,
 
     case FP_IOCTL_SET_BUFFER:
     case FP_IOCTL_SET_MIN_TO_COPY:
+    case FP_IOCTL_SET_LOOPBACK:
+    case FP_IOCTL_SET_PROMISCUOUS:
         if (in_len != sizeof(u32))
             return FP_REQ_BAD_LENGTH;
         memcpy(&u32, in, sizeof(u32));
         if (code == FP_IOCTL_SET_BUFFER && u32.value > FP_MAX_BUFFER_SIZE)
+            return FP_REQ_BAD_VALUE;
+        if ((code == FP_IOCTL_SET_LOOPBACK || code == FP_IOCTL_SET_PROMISCUOUS) && u32.value > 1)
             return FP_REQ_BAD_VALUE;
         req->value = u32.value;
         return FP_REQ_OK;

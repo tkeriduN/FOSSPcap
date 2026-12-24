@@ -14,6 +14,7 @@ _Dispatch_type_(IRP_MJ_CREATE)         DRIVER_DISPATCH FpDispatchCreate;
 _Dispatch_type_(IRP_MJ_CLEANUP)        DRIVER_DISPATCH FpDispatchCleanup;
 _Dispatch_type_(IRP_MJ_CLOSE)          DRIVER_DISPATCH FpDispatchClose;
 _Dispatch_type_(IRP_MJ_READ)           DRIVER_DISPATCH FpDispatchRead;
+_Dispatch_type_(IRP_MJ_WRITE)          DRIVER_DISPATCH FpDispatchWrite;
 _Dispatch_type_(IRP_MJ_DEVICE_CONTROL) DRIVER_DISPATCH FpDispatchControl;
 
 static PDEVICE_OBJECT g_FpDevice;
@@ -108,6 +109,31 @@ FpDispatchRead(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 
 _Use_decl_annotations_
 NTSTATUS
+FpDispatchWrite(PDEVICE_OBJECT DeviceObject, PIRP Irp)
+{
+    PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(Irp);
+    ULONG length = stack->Parameters.Write.Length;
+    const UCHAR *buffer;
+    NTSTATUS status;
+
+    UNREFERENCED_PARAMETER(DeviceObject);
+
+    /* No MDL means a zero-length write. */
+    if (Irp->MdlAddress == NULL) {
+        return FpComplete(Irp, STATUS_INVALID_BUFFER_SIZE, 0);
+    }
+    buffer = (const UCHAR *)MmGetSystemAddressForMdlSafe(Irp->MdlAddress,
+                                                         NormalPagePriority | MdlMappingNoExecute | MdlMappingNoWrite);
+    if (buffer == NULL) {
+        return FpComplete(Irp, STATUS_INSUFFICIENT_RESOURCES, 0);
+    }
+
+    status = FpOpenWrite((PFP_OPEN)stack->FileObject->FsContext, buffer, length);
+    return FpComplete(Irp, status, NT_SUCCESS(status) ? length : 0);
+}
+
+_Use_decl_annotations_
+NTSTATUS
 FpDispatchControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
     PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(Irp);
@@ -143,6 +169,7 @@ FpDeviceCreate(VOID)
     dispatch[IRP_MJ_CLEANUP] = FpDispatchCleanup;
     dispatch[IRP_MJ_CLOSE] = FpDispatchClose;
     dispatch[IRP_MJ_READ] = FpDispatchRead;
+    dispatch[IRP_MJ_WRITE] = FpDispatchWrite;
     dispatch[IRP_MJ_DEVICE_CONTROL] = FpDispatchControl;
 
     NdisZeroMemory(&attrs, sizeof(attrs));
@@ -161,7 +188,7 @@ FpDeviceCreate(VOID)
         return status;
     }
 
-    /* Reads are described by an MDL instead of being copied an extra time. */
+    /* Reads and writes are described by an MDL instead of being copied an extra time. */
     g_FpDevice->Flags |= DO_DIRECT_IO;
     return STATUS_SUCCESS;
 }

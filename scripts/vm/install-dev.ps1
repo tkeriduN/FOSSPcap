@@ -17,13 +17,18 @@
     folder, which is where Wireshark looks first. It needs "vm-package-x64".
     Give it together with -Uninstall to remove them again.
 
+    -NpcapCompat makes programs written for Npcap work unmodified: it installs a
+    service named "npcap", which Wireshark's start page and Nmap look for, and
+    puts the DLLs in System32\Npcap and SysWOW64\Npcap. It refuses to do so if
+    Npcap is installed. -Uninstall always removes this. Needs "vm-package-x64".
+
     A report of the machine state is written after every run; attach it when
     reporting results.
 
     SPDX-License-Identifier: BSD-3-Clause
 
 .EXAMPLE
-    .\install-dev.ps1 -PackageDir C:\temp\vm-package-x64 -WiresharkDir 'C:\Program Files\Wireshark'
+    .\install-dev.ps1 -PackageDir C:\temp\vm-package-x64 -NpcapCompat
 
 .EXAMPLE
     .\install-dev.ps1 -Uninstall
@@ -37,6 +42,9 @@ param(
     [switch]$Uninstall,
 
     [string]$WiresharkDir,
+
+    [Parameter(ParameterSetName = 'Install')]
+    [switch]$NpcapCompat,
 
     [string]$ReportPath = (Join-Path (Get-Location) 'fosspcap-vm-report.txt')
 )
@@ -55,6 +63,7 @@ function Assert-Elevated {
     if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
         throw 'Run this script from an elevated PowerShell.'
     }
+    if (-not [Environment]::Is64BitProcess) { throw 'Run this script from a 64-bit PowerShell.' }
 }
 
 function Test-TestSigning {
@@ -127,45 +136,101 @@ function Write-Report {
     Write-Host "Report written to $ReportPath"
 }
 
-# Lists the hashes of the files copied to Wireshark, so that only those are
+# Lists the hashes of the files copied to a folder, so that only those are
 # replaced or removed later.
 $MarkerName = 'fosspcap-files.txt'
 $DllNames = 'Packet.dll', 'wpcap.dll'
 
-function Remove-WiresharkDlls {
-    $marker = Join-Path $WiresharkDir $MarkerName
+function Remove-OurFiles {
+    param([string]$Directory)
+    $marker = Join-Path $Directory $MarkerName
     if (-not (Test-Path $marker)) { return }
     $ours = @(Get-Content $marker)
-    foreach ($name in $DllNames) {
-        $path = Join-Path $WiresharkDir $name
-        if ((Test-Path $path) -and $ours -contains (Get-FileHash $path).Hash) {
-            Remove-Item $path
-            Write-Host "Removed $path"
+    foreach ($file in @(Get-ChildItem $Directory -File | Where-Object { $_.Extension -in '.dll', '.exe' })) {
+        if ($ours -contains (Get-FileHash $file.FullName).Hash) {
+            Remove-Item $file.FullName
+            Write-Host "Removed $($file.FullName)"
         }
     }
     Remove-Item $marker
 }
 
-function Install-WiresharkDlls {
-    if (-not (Test-Path (Join-Path $WiresharkDir 'dumpcap.exe'))) { throw "Wireshark not found in $WiresharkDir" }
-    $source = Join-Path $PackageDir 'x64'
-    foreach ($name in $DllNames) {
-        if (-not (Test-Path (Join-Path $source $name))) { throw "$name not found in $source" }
+function Copy-OurFiles {
+    param([string]$Source, [string[]]$Names, [string]$Directory)
+    foreach ($name in $Names) {
+        if (-not (Test-Path (Join-Path $Source $name))) { throw "$name not found in $Source" }
     }
-    Remove-WiresharkDlls
-    foreach ($name in $DllNames) {
-        if (Test-Path (Join-Path $WiresharkDir $name)) { throw "$WiresharkDir already has another $name; not replacing it." }
+    Remove-OurFiles $Directory
+    foreach ($name in $Names) {
+        if (Test-Path (Join-Path $Directory $name)) { throw "$Directory already has another $name; not replacing it." }
     }
-    $hashes = $DllNames | ForEach-Object { (Get-FileHash (Join-Path $source $_)).Hash }
-    Set-Content -Path (Join-Path $WiresharkDir $MarkerName) -Value $hashes -Encoding ASCII
-    foreach ($name in $DllNames) { Copy-Item (Join-Path $source $name) $WiresharkDir }
-    Write-Host "Copied $($DllNames -join ' and ') to $WiresharkDir"
+    $hashes = $Names | ForEach-Object { (Get-FileHash (Join-Path $Source $_)).Hash }
+    Set-Content -Path (Join-Path $Directory $MarkerName) -Value $hashes -Encoding ASCII
+    foreach ($name in $Names) { Copy-Item (Join-Path $Source $name) $Directory }
+    Write-Host "Copied $($Names -join ', ') to $Directory"
+}
+
+# Npcap compatibility: the names that Wireshark and Nmap look for.
+$CompatService = 'npcap'
+$CompatProgram = 'fosspcap-compat.exe'
+$CompatDirs = [ordered]@{
+    'x64' = "$env:SystemRoot\System32\Npcap"
+    'x86' = "$env:SystemRoot\SysWOW64\Npcap"
+}
+
+function Assert-NoNpcap {
+    $service = Get-CimInstance Win32_BaseService -Filter "Name='$CompatService'"
+    if ($service -and $service.PathName -notlike "*\$CompatProgram*") {
+        throw "Npcap is installed ($($service.PathName)). Remove it first, or leave out -NpcapCompat."
+    }
+    foreach ($directory in $CompatDirs.Values) {
+        if ((Test-Path $directory) -and -not (Test-Path (Join-Path $directory $MarkerName))) {
+            throw "$directory exists and is not FOSSPcap's. Remove Npcap first, or leave out -NpcapCompat."
+        }
+    }
+}
+
+function Uninstall-Compat {
+    $service = Get-CimInstance Win32_BaseService -Filter "Name='$CompatService'"
+    if ($service -and $service.PathName -like "*\$CompatProgram*") {
+        Stop-Service $CompatService
+        $code = Invoke-Native 'sc.exe' @('delete', $CompatService)
+        if ($code -ne 0) { Write-Warning "sc delete returned $code." }
+        # The process may live on for a moment and keep its file open.
+        Get-Process ([IO.Path]::GetFileNameWithoutExtension($CompatProgram)) -ErrorAction SilentlyContinue |
+            Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
+    }
+    foreach ($directory in $CompatDirs.Values) {
+        if (-not (Test-Path (Join-Path $directory $MarkerName))) { continue }
+        Remove-OurFiles $directory
+        if (-not (Get-ChildItem $directory)) { Remove-Item $directory }
+    }
+}
+
+function Install-Compat {
+    Uninstall-Compat
+    foreach ($arch in $CompatDirs.Keys) {
+        $directory = $CompatDirs[$arch]
+        [void](New-Item -ItemType Directory $directory -Force)
+        $names = if ($arch -eq 'x64') { $DllNames + $CompatProgram } else { $DllNames }
+        Copy-OurFiles (Join-Path $PackageDir $arch) $names $directory
+    }
+    $code = Invoke-Native 'sc.exe' @('create', $CompatService,
+        'binPath=', (Join-Path $CompatDirs['x64'] $CompatProgram),
+        'start=', 'auto', 'depend=', $ServiceName, 'obj=', 'NT AUTHORITY\LocalService',
+        'DisplayName=', 'FOSSPcap compatibility service')
+    if ($code -ne 0) { throw "sc create failed with exit code $code." }
+    [void](Invoke-Native 'sc.exe' @('description', $CompatService,
+        'Lets programs that look for a service named npcap find FOSSPcap. This is not Npcap.'))
+    Start-Service $CompatService
 }
 
 Assert-Elevated
 
 if ($Uninstall) {
-    if ($WiresharkDir) { Remove-WiresharkDlls }
+    # Before the driver, which the compatibility service depends on.
+    Uninstall-Compat
+    if ($WiresharkDir) { Remove-OurFiles $WiresharkDir }
     $code = Invoke-Native 'netcfg.exe' @('-u', $ComponentId)
     if ($code -ne 0) { Write-Warning "netcfg -u returned $code (the filter may not have been installed)." }
 
@@ -194,6 +259,11 @@ if (-not (Test-TestSigning)) {
     throw 'Test signing is not enabled. Run "bcdedit /set testsigning on" (Secure Boot must be off) and reboot.'
 }
 
+if ($NpcapCompat) { Assert-NoNpcap }
+if ($WiresharkDir -and -not (Test-Path (Join-Path $WiresharkDir 'dumpcap.exe'))) {
+    throw "Wireshark not found in $WiresharkDir"
+}
+
 # The build output has a second copy of the INF file, without a catalog.
 $inf = Get-ChildItem -Path $PackageDir -Recurse -Filter $InfName |
     Where-Object {
@@ -214,4 +284,5 @@ foreach ($store in $CertificateStores) {
 $code = Invoke-Native 'netcfg.exe' @('-l', $inf.FullName, '-c', 's', '-i', $ComponentId)
 Write-Report
 if ($code -ne 0) { throw "netcfg failed with exit code $code." }
-if ($WiresharkDir) { Install-WiresharkDlls }
+if ($WiresharkDir) { Copy-OurFiles (Join-Path $PackageDir 'x64') $DllNames $WiresharkDir }
+if ($NpcapCompat) { Install-Compat }
