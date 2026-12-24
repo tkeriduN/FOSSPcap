@@ -17,6 +17,8 @@
 
 #include <pcap/pcap.h>
 
+#include "Packet32.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -120,6 +122,7 @@ open_device(const char *device, const char *filter)
     pcap_set_snaplen(p, 262144);
     pcap_set_timeout(p, 100);
     pcap_set_immediate_mode(p, 1);
+    pcap_set_buffer_size(p, 0x1000000);
     pcap_set_promisc(p, 1); /* as dumpcap does; it has no meaning here */
     rc = pcap_activate(p);
     if (rc < 0)
@@ -481,6 +484,65 @@ test_ping(const address *at)
     pcap_close(p);
 }
 
+/*
+ * The sender can choose not to see its own packets. Not reachable through this
+ * build of wpcap.dll, so Packet.dll is used directly.
+ */
+static void
+test_skip_own(const address *where)
+{
+    static const UINT modes[2] = {NPF_DISABLE_LOOPBACK, NPF_ENABLE_LOOPBACK};
+    HMODULE dll = GetModuleHandleW(L"Packet.dll");
+    LPADAPTER(*open_adapter)(PCHAR);
+    VOID(*close_adapter)(LPADAPTER);
+    BOOLEAN(*set_loopback)(LPADAPTER, UINT);
+    BOOLEAN(*set_buff)(LPADAPTER, int);
+    BOOLEAN(*set_bpf)(LPADAPTER, struct bpf_program *);
+    BOOLEAN(*send_packet)(LPADAPTER, LPPACKET, BOOLEAN);
+    BOOLEAN(*get_stats)(LPADAPTER, struct bpf_stat *);
+    u_short from = (u_short)(41000 + GetTickCount64() % 5000);
+    pcap_t *p = open_device(DEVICE, NULL);
+    struct bpf_program program;
+    struct bpf_stat stats[2];
+    LPADAPTER adapter;
+    PACKET packet;
+    u_char data[128];
+    char filter[32];
+    int ok, i;
+
+    if (dll == NULL)
+        die("Packet.dll", "not loaded");
+    *(FARPROC *)&open_adapter = GetProcAddress(dll, "PacketOpenAdapter");
+    *(FARPROC *)&close_adapter = GetProcAddress(dll, "PacketCloseAdapter");
+    *(FARPROC *)&set_loopback = GetProcAddress(dll, "PacketSetLoopbackBehavior");
+    *(FARPROC *)&set_buff = GetProcAddress(dll, "PacketSetBuff");
+    *(FARPROC *)&set_bpf = GetProcAddress(dll, "PacketSetBpf");
+    *(FARPROC *)&send_packet = GetProcAddress(dll, "PacketSendPacket");
+    *(FARPROC *)&get_stats = GetProcAddress(dll, "PacketGetStatsEx");
+    adapter = open_adapter(DEVICE);
+    if (adapter == NULL)
+        die("PacketOpenAdapter", "failed");
+    /* Only the SYN, not the RST that answers it. */
+    sprintf_s(filter, sizeof(filter), "tcp src port %u", from);
+    if (pcap_compile(p, &program, filter, 1, PCAP_NETMASK_UNKNOWN) != 0)
+        die("pcap_compile", pcap_geterr(p));
+    memset(stats, 0, sizeof(stats));
+    memset(&packet, 0, sizeof(packet));
+    packet.Buffer = data;
+    packet.Length = make_syn(data, where, from, 1);
+    ok = set_buff(adapter, 65536) && set_bpf(adapter, &program);
+    for (i = 0; i < 2; i++) {
+        ok = ok && set_loopback(adapter, modes[i]) && send_packet(adapter, &packet, TRUE);
+        Sleep(200);
+        ok = ok && get_stats(adapter, &stats[i]);
+    }
+    printf("      the sender captured %u, then %u\n", stats[0].bs_capt, stats[1].bs_capt);
+    check(ok && stats[0].bs_capt == 0 && stats[1].bs_capt == 1, "the sender can leave out its own packets");
+    pcap_freecode(&program);
+    close_adapter(adapter);
+    pcap_close(p);
+}
+
 /* What must not be sent. */
 static void
 test_refused(void)
@@ -580,6 +642,7 @@ test_many(const address *where)
     pcap_t *sender = open_device(DEVICE, "tcp port 1"), *p = open_device(DEVICE, (where->family == FAMILY_IPV4) ? "icmp" : "icmp6");
     ULONGLONG start = GetTickCount64();
     u_char packet[128];
+    struct pcap_stat stats = {0};
     u_int len;
     seen s = {0};
     int i, errors = 0;
@@ -594,7 +657,9 @@ test_many(const address *where)
     }
     printf("      %d packets in %llu ms, %d errors\n", COUNT, GetTickCount64() - start, errors);
     drain(p, &s);
-    printf("      captured %d requests and %d replies\n", s.requests, s.replies);
+    pcap_stats(p, &stats);
+    /* Windows does not answer all of them if they come this fast. */
+    printf("      captured %d requests and %d replies, dropped %u\n", s.requests, s.replies, stats.ps_drop);
     check(errors == 0 && s.requests == COUNT, "many packets in a row are all sent");
     pcap_close(sender);
     pcap_close(p);
@@ -695,6 +760,8 @@ main(int argc, char **argv)
         test_syn(&where[i], 0);
         test_ping(&where[i]);
     }
+    test_skip_own(&where[0]);
+    test_skip_own(&where[1]);
     test_refused();
     if (count == 3)
         test_separate(&where[2]);

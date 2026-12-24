@@ -220,6 +220,11 @@ function Install-Compat {
         'start=', 'auto', 'depend=', $ServiceName, 'obj=', 'NT AUTHORITY\LocalService',
         'DisplayName=', 'FOSSPcap compatibility service')
     if ($code -ne 0) { throw "sc create failed with exit code $code." }
+    # Nmap reads these to learn that there is \Device\NPF_Loopback. They go away with the service.
+    $parameters = New-Item "HKLM:\SYSTEM\CurrentControlSet\Services\$CompatService\Parameters" -Force
+    foreach ($name in 'LoopbackSupport', 'DltNull') {
+        [void]($parameters | New-ItemProperty -Name $name -PropertyType DWord -Value 1)
+    }
     [void](Invoke-Native 'sc.exe' @('description', $CompatService,
         'Lets programs that look for a service named npcap find FOSSPcap. This is not Npcap.'))
     Start-Service $CompatService

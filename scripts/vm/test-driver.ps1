@@ -8,6 +8,8 @@
     after install-dev.ps1, in an elevated PowerShell. The tests make TCP
     connections to -TargetHost.
 
+    Random packets are sent from the computer to itself.
+
     The tests also send an ARP request to the next hop and a few thousand small
     frames to an invented address. Random frames are only sent if -SendAdapter
     names an adapter for them; use one that leads to no network.
@@ -106,6 +108,71 @@ function Test-Removal {
     Add-Result $Name ($ready -and $process.ExitCode -eq 0) "ready: $ready, exit code $($process.ExitCode)"
 }
 
+function Start-LoopbackTraffic {
+    # Captures and sends inside the computer until Stop-LoopbackTraffic.
+    $info = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSScriptRoot 'x64\looptest.exe'), '--traffic')
+    $info.UseShellExecute = $false
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $process = [Diagnostics.Process]::Start($info)
+    Write-Line "  loopback traffic: $($process.StandardOutput.ReadLine())"
+    return $process
+}
+
+function Stop-LoopbackTraffic {
+    param([Diagnostics.Process]$Process, [string]$Name)
+    Write-Line ''
+    Write-Line "== $Name ($(Get-Date -Format T))"
+    $working = -not $Process.HasExited
+    if ($working) {
+        $Process.StandardInput.WriteLine('stop')
+        $Process.StandardInput.Close()
+    }
+    if (-not $Process.WaitForExit(30000)) { $Process.Kill(); $Process.WaitForExit() }
+    $Process.StandardOutput.ReadToEnd().TrimEnd() -split "`r?`n" | ForEach-Object { Write-Line "  $_" }
+    Add-Result $Name ($working -and $Process.ExitCode -eq 0) "exit code $($Process.ExitCode)"
+}
+
+function Test-LocalConnection {
+    # Whether a connection inside the computer works.
+    $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+    $client = [Net.Sockets.TcpClient]::new()
+    try {
+        $listener.Start()
+        $client.Connect('127.0.0.1', $listener.LocalEndpoint.Port)
+        return $client.Connected
+    } catch {
+        Write-Line "  $_"
+        return $false
+    } finally {
+        $client.Dispose()
+        $listener.Stop()
+    }
+}
+
+function Test-WiresharkLoopback {
+    # The same with traffic inside the computer.
+    $name = 'live capture of loopback with Wireshark''s dumpcap'
+    Write-Line ''
+    Write-Line "== $name ($(Get-Date -Format T))"
+    $file = Join-Path ([System.IO.Path]::GetTempPath()) 'fosspcap-loop.pcapng'
+    Remove-Item $file -ErrorAction SilentlyContinue
+    $process = Start-Process -FilePath $dumpcap -PassThru -NoNewWindow -ArgumentList '-q', '-i', '\Device\NPF_Loopback',
+        '-a', 'duration:6', '-w', "`"$file`""
+    $null = $process.Handle
+    Start-Sleep -Seconds 3
+    $null = Test-LocalConnection
+    if (-not $process.WaitForExit(30000)) { $process.Kill(); $process.WaitForExit() }
+    $ErrorActionPreference = 'Continue'
+    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+    $lines = @(& (Join-Path $WiresharkDir 'tshark.exe') -r $file -Y 'null && ip.addr == 127.0.0.1 && tcp.flags.syn == 1' 2>&1)
+    $ErrorActionPreference = 'Stop'
+    $lines | Select-Object -First 6 | ForEach-Object { Write-Line "  $_" }
+    $syn = @($lines -match 'SYN')
+    Add-Result $name ($process.ExitCode -eq 0 -and $syn.Count -ge 2) "exit code $($process.ExitCode), $($syn.Count) packets"
+    Remove-Item $file -ErrorAction SilentlyContinue
+}
+
 function Get-TargetAdapter {
     # The network adapter that leads to the target.
     $address = [System.Net.Dns]::GetHostAddresses($TargetHost) |
@@ -157,6 +224,8 @@ foreach ($arch in 'x64', 'x86') {
 $compat = Get-CimInstance Win32_Service -Filter "Name='npcap'"
 if ($compat -and $compat.PathName -like '*fosspcap-compat.exe*') {
     Add-Result 'the npcap service is running' ($compat.State -eq 'Running') $compat.State
+    $parameters = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\npcap\Parameters'
+    Add-Result 'Nmap is told about loopback' ($parameters.LoopbackSupport -eq 1 -and $parameters.DltNull -eq 1) "$parameters"
     # Programs for Npcap add these folders to their search path.
     foreach ($arch in @{ x64 = 'System32' }, @{ x86 = 'SysWOW64' }) {
         $name = [string]@($arch.Keys)[0]
@@ -179,6 +248,7 @@ $dumpcap = Join-Path $WiresharkDir 'dumpcap.exe'
 if (Test-Path $dumpcap) {
     Invoke-Test 'dumpcap -D' $dumpcap @('-D')
     Test-Wireshark
+    Test-WiresharkLoopback
 } else {
     Write-Line "SKIP  dumpcap (not found in $WiresharkDir)"
 }
@@ -190,6 +260,8 @@ if ($SendAdapter) {
     Write-Line 'SKIP  random frames (no -SendAdapter)'
 }
 Invoke-Test "random requests, $FuzzSeconds s" (Join-Path $PSScriptRoot 'x64\fuzz_ioctl.exe') $fuzz
+Invoke-Test "random requests and packets inside the computer, $FuzzSeconds s" (Join-Path $PSScriptRoot 'x64\fuzz_ioctl.exe') @("$FuzzSeconds", 'loopback')
+Invoke-Test 'traffic inside the computer after random requests' (Join-Path $PSScriptRoot 'x64\looptest.exe')
 Invoke-Test 'capture after random requests' (Join-Path $PSScriptRoot 'x64\fptest.exe') @($TargetHost, "$TargetPort")
 
 Write-Line ''
@@ -213,11 +285,19 @@ if ($Uninstall) {
     # The capture is in promiscuous mode. Windows may not know about it, though.
     $adapterName = (Get-TargetAdapter).Name
     $before = (Get-NetAdapter -Name $adapterName).PromiscuousMode
+    # Uninstalling does not end this one: the driver leaves when its last handle is closed.
+    $loopback = Start-LoopbackTraffic
     Test-Removal 'capture and send while the driver is uninstalled' {
         Write-Line "  promiscuous mode according to Windows: $before, during the capture $((Get-NetAdapter -Name $adapterName).PromiscuousMode)"
         & (Join-Path $PSScriptRoot 'install-dev.ps1') -Uninstall -WiresharkDir $WiresharkDir
     }
-    $left = Get-CimInstance Win32_SystemDriver -Filter "Name='fosspcap'"
+    Stop-LoopbackTraffic $loopback 'loopback capture while the driver is uninstalled'
+    $deadline = (Get-Date).AddSeconds(20)
+    do {
+        Start-Sleep -Seconds 1
+        $left = Get-CimInstance Win32_SystemDriver -Filter "Name='fosspcap'"
+    } while ($left -and (Get-Date) -lt $deadline)
+    Add-Result 'connections inside the computer work after uninstalling' (Test-LocalConnection) 'no connection'
     $detail = if ($left) { "still $($left.State)" } else { '' }
     Add-Result 'the driver is gone' (-not $left) $detail
     $leftovers = @(Get-ChildItem $PSScriptRoot -Recurse -Filter *.cer | ForEach-Object {

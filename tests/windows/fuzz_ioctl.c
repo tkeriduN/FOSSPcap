@@ -2,12 +2,13 @@
  * Sends random requests to the driver's control device from several threads.
  * What it tests is that the system survives; run it under Driver Verifier.
  *
- *   fuzz_ioctl <seconds> [adapter GUID]
+ *   fuzz_ioctl <seconds> [adapter GUID | loopback]
  *
  * With a GUID it also sends random frames on that adapter, as fast as possible,
  * and turns promiscuous mode on and off. Two more threads then make requests on
  * handles that are being closed.
- * Use an adapter without a network behind it.
+ * Use an adapter without a network behind it, or "loopback": then the frames are
+ * packets from the computer to itself, random but for their addresses.
  *
  * SPDX-License-Identifier: BSD-3-Clause
  * Copyright (c) 2026, Isak Adamssvärd and the FOSSPcap contributors
@@ -38,6 +39,7 @@ static fp_adapter_info g_adapters[MAX_ADAPTERS];
 static uint32_t g_adapter_count;
 static uint8_t g_send_guid[16];
 static int g_sending;
+static int g_loopback; /* sending inside the computer */
 static ULONGLONG g_end;
 static uint32_t g_seed;
 static volatile LONG64 g_requests, g_succeeded, g_sent;
@@ -151,6 +153,40 @@ plausible_input(uint32_t *rng, DWORD code, uint8_t *in, HANDLE event, int send_s
     }
 }
 
+/*
+ * A packet from the computer to itself, of 'len' bytes. The start is random, but
+ * the source is not: answers to it must not leave the computer.
+ */
+static void
+loopback_packet(uint32_t *rng, uint8_t *p, uint32_t len)
+{
+    uint8_t *ip = p + 4;
+    uint32_t family = (next(rng) % 2 == 0) ? 2u : 24u, i;
+
+    if (len < 44)
+        return; /* refused, whatever it contains */
+    for (i = 0; i < len && i < 100; i++)
+        p[i] = (uint8_t)next(rng);
+    memcpy(p, &family, 4);
+    len -= 4;
+    if (family == 2) {
+        ip[0] = (next(rng) % 8 == 0) ? (uint8_t)next(rng) : 0x45;
+        ip[2] = (uint8_t)(len >> 8);
+        ip[3] = (uint8_t)len;
+        if (next(rng) % 4 != 0)
+            ip[6] = ip[7] = 0; /* not a fragment */
+        memcpy(ip + 12, "\x7f\0\0\1\x7f\0\0\1", 8);
+    } else {
+        ip[0] = (next(rng) % 8 == 0) ? (uint8_t)next(rng) : 0x60;
+        ip[4] = (uint8_t)((len - 40) >> 8);
+        ip[5] = (uint8_t)(len - 40);
+        memset(ip + 8, 0, 32);
+        ip[23] = ip[39] = 1;
+    }
+    if (next(rng) % 16 == 0)
+        p[next(rng) % 8] = (uint8_t)next(rng); /* family, version or a length */
+}
+
 static DWORD WINAPI
 worker(void *param)
 {
@@ -196,6 +232,8 @@ worker(void *param)
             in_len = (next(&rng) % 8 == 0) ? random_length(&rng) : 14 + next(&rng) % 1501;
             for (i = 0; i < in_len && i < 64; i++)
                 in[i] = (uint8_t)next(&rng);
+            if (g_loopback)
+                loopback_packet(&rng, in, in_len);
             memset(&ov, 0, sizeof(ov));
             ov.hEvent = done;
             n = 0;
@@ -314,6 +352,7 @@ main(int argc, char **argv)
     fp_adapter_list header;
     fp_version_info version;
     WCHAR text[64];
+    static const CLSID loopback = FP_LOOP_ADAPTER_GUID;
     CLSID guid;
     HANDLE threads[THREADS + 2], device, done;
     DWORD n, code, count = THREADS;
@@ -321,11 +360,14 @@ main(int argc, char **argv)
     int failed = 0;
 
     if (argc < 2) {
-        printf("usage: fuzz_ioctl <seconds> [adapter GUID]\n");
+        printf("usage: fuzz_ioctl <seconds> [adapter GUID | loopback]\n");
         return 2;
     }
     if (argc > 2) {
-        if (MultiByteToWideChar(CP_ACP, 0, argv[2], -1, text, 64) == 0 || CLSIDFromString(text, &guid) != S_OK) {
+        g_loopback = strcmp(argv[2], "loopback") == 0;
+        if (g_loopback) {
+            guid = loopback;
+        } else if (MultiByteToWideChar(CP_ACP, 0, argv[2], -1, text, 64) == 0 || CLSIDFromString(text, &guid) != S_OK) {
             printf("not a GUID: %s\n", argv[2]);
             return 2;
         }
