@@ -33,6 +33,10 @@ DEFINE_GUID(FP_WFP_CALLOUT_V6, 0xaeb79aa5, 0xd3da, 0x4394, 0xb6, 0xc7, 0xbb, 0x5
 /* How long to wait for others who are changing the filters, in milliseconds. */
 #define FP_WFP_PATIENCE 5000
 
+/* How often to try to add our filters, and the time between, in milliseconds. */
+#define FP_WFP_ATTEMPTS 5
+#define FP_WFP_PAUSE    1000
+
 /* The index of everything that exists once for each version of IP. */
 enum { FpIpv4 = 0, FpIpv6, FpIpVersions };
 
@@ -47,22 +51,36 @@ typedef struct _FP_LOOP_FRAME {
 FP_MODULE g_FpLoopback;
 
 /*
- * The lock comes after FP_OPEN.RequestLock and before all others. It is held
- * during calls to the filter engine, which is a service and may be slow.
+ * Calls to the filter engine are made by FpLoopbackWork() only. It runs in a
+ * system thread, because a session might otherwise end with the process that
+ * happened to be first. The engine is a service and may be slow, or be blocked by
+ * others; whoever closes a handle does not wait for it.
+ *
+ * The lock comes after FP_OPEN.RequestLock and before all others. It is held for
+ * short moments only.
  */
 static EX_PUSH_LOCK g_Lock;
-static ULONG        g_Users;    /* handles bound to g_FpLoopback */
-static HANDLE       g_Engine;   /* our session; the filters go away with it */
-static BOOLEAN      g_Prepared; /* everything below is set up */
+static ULONG        g_Users;    /* handles bound to g_FpLoopback, or about to be */
+static BOOLEAN      g_Renew;    /* the engine was restarted, and our filters are gone */
+static BOOLEAN      g_Closing;  /* the driver is about to be unloaded */
+static BOOLEAN      g_Working;  /* FpLoopbackWork() is running or will */
+static KEVENT       g_Settled;  /* set while g_Working is FALSE */
+static NTSTATUS     g_Status;   /* why g_Engine is NULL, if there are users */
+static PIO_WORKITEM g_WorkItem;
 
+/* These belong to FpLoopbackWork() while g_Working is TRUE. */
+static HANDLE  g_Engine;   /* our session; the filters go away with it */
+static BOOLEAN g_Prepared; /* everything below is set up */
+
+/* These stay in place from the first bind until the driver is unloaded. */
 static PNDIS_GENERIC_OBJECT g_NdisObject;
 static NDIS_HANDLE          g_Pool;
 static HANDLE               g_Injection[FpIpVersions];
 static UINT32               g_CalloutIds[FpIpVersions]; /* 0: not registered */
 static HANDLE               g_BfeChanges;
-static PIO_WORKITEM         g_WorkItem;
-static volatile LONG        g_WorkQueued;
-static EX_RUNDOWN_REF       g_Rundown; /* callbacks that are running */
+static EX_RUNDOWN_REF       g_Rundown; /* callouts that are running */
+
+static IO_WORKITEM_ROUTINE FpLoopbackWork;
 
 static VOID
 FpLoopbackLock(VOID)
@@ -76,6 +94,15 @@ FpLoopbackUnlock(VOID)
 {
     ExReleasePushLockExclusive(&g_Lock);
     KeLeaveCriticalRegion();
+}
+
+static VOID
+FpLoopbackDelay(_In_ LONG Milliseconds)
+{
+    LARGE_INTEGER delay;
+
+    delay.QuadPart = -10000LL * Milliseconds;
+    (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
 }
 
 /* ---- Callouts ---- */
@@ -97,7 +124,8 @@ FpLoopbackClassify(_In_ const FWPS_INCOMING_VALUES0 *Values,
     int version = (Values->layerId == FWPS_LAYER_OUTBOUND_IPPACKET_V6) ? FpIpv6 : FpIpv4;
     PNET_BUFFER_LIST nbl = (PNET_BUFFER_LIST)LayerData;
     FWPS_PACKET_INJECTION_STATE state;
-    HANDLE sender = NULL;
+    HANDLE context = NULL;
+    LONG64 sender = 0;
 
     UNREFERENCED_PARAMETER(Metadata);
     UNREFERENCED_PARAMETER(ClassifyContext);
@@ -111,12 +139,12 @@ FpLoopbackClassify(_In_ const FWPS_INCOMING_VALUES0 *Values,
         return;
     }
 
-    /* The context is the handle that sent the packet. It is only compared. */
-    state = FwpsQueryPacketInjectionState0(g_Injection[version], nbl, &sender);
-    if (state != FWPS_PACKET_INJECTED_BY_SELF && state != FWPS_PACKET_PREVIOUSLY_INJECTED_BY_SELF) {
-        sender = NULL;
+    /* The context is the number of the handle that sent the packet. */
+    state = FwpsQueryPacketInjectionState0(g_Injection[version], nbl, &context);
+    if (state == FWPS_PACKET_INJECTED_BY_SELF || state == FWPS_PACKET_PREVIOUSLY_INJECTED_BY_SELF) {
+        sender = (LONG64)(ULONG_PTR)context;
     }
-    FpCaptureLoopback(nbl, (version == FpIpv6) ? FP_LOOP_IPV6 : FP_LOOP_IPV4, (const FP_OPEN *)sender);
+    FpCaptureLoopback(nbl, (version == FpIpv6) ? FP_LOOP_IPV6 : FP_LOOP_IPV4, sender);
     ExReleaseRundownProtection(&g_Rundown);
 }
 
@@ -140,7 +168,7 @@ FpLoopbackCloseEngine(VOID)
     }
 }
 
-/* Sends the traffic inside the computer to our callouts. The caller holds g_Lock. */
+/* Sends the traffic inside the computer to our callouts. */
 static NTSTATUS
 FpLoopbackOpenEngine(VOID)
 {
@@ -171,7 +199,12 @@ FpLoopbackOpenEngine(VOID)
     sublayer.subLayerKey = FP_WFP_SUBLAYER;
     sublayer.displayData.name = L"FOSSPcap loopback capture";
     sublayer.weight = 0xffff;
-    status = FwpmSubLayerAdd0(g_Engine, &sublayer, NULL);
+
+    /* One transaction, so that others who hold the lock are waited for only once. */
+    status = FwpmTransactionBegin0(g_Engine, 0);
+    if (NT_SUCCESS(status)) {
+        status = FwpmSubLayerAdd0(g_Engine, &sublayer, NULL);
+    }
 
     for (version = 0; NT_SUCCESS(status) && version < FpIpVersions; version++) {
         RtlZeroMemory(&callout, sizeof(callout));
@@ -200,60 +233,54 @@ FpLoopbackOpenEngine(VOID)
         filter.action.calloutKey = callout.calloutKey;
         status = FwpmFilterAdd0(g_Engine, &filter, NULL, NULL);
     }
+    if (NT_SUCCESS(status)) {
+        status = FwpmTransactionCommit0(g_Engine);
+    }
+    /* Closing the session also ends a transaction that was not committed. */
     if (!NT_SUCCESS(status)) {
         FpLoopbackCloseEngine();
     }
     return status;
 }
 
-/*
- * The filter engine is the service BFE. When that is restarted our filters are
- * gone, and have to be added again.
- */
+/* Makes FpLoopbackWork() look at what has changed. The caller holds g_Lock. */
 static VOID
-FpLoopbackRenew(_In_ PDEVICE_OBJECT DeviceObject, _In_opt_ PVOID Context)
+FpLoopbackKick(VOID)
 {
-    UNREFERENCED_PARAMETER(DeviceObject);
-    UNREFERENCED_PARAMETER(Context);
-
-    /* First, so that a change from now on is not missed. */
-    InterlockedExchange(&g_WorkQueued, 0);
-
-    FpLoopbackLock();
-    FpLoopbackCloseEngine();
-    if (g_Users != 0) {
-        (VOID)FpLoopbackOpenEngine();
+    if (!g_Working) {
+        g_Working = TRUE;
+        KeClearEvent(&g_Settled);
+        IoQueueWorkItem(g_WorkItem, FpLoopbackWork, DelayedWorkQueue, NULL);
     }
-    FpLoopbackUnlock();
-    ExReleaseRundownProtection(&g_Rundown);
 }
 
-/* Called by the filter engine, which waits; the work is therefore done elsewhere. */
+/*
+ * The filter engine is the service BFE. When that is restarted our filters are
+ * gone, and have to be added again. The engine waits for this function.
+ */
 static VOID NTAPI
 FpLoopbackBfeChanged(_Inout_ VOID *Context, _In_ FWPM_SERVICE_STATE NewState)
 {
     UNREFERENCED_PARAMETER(Context);
 
-    if (NewState != FWPM_SERVICE_RUNNING || !ExAcquireRundownProtection(&g_Rundown)) {
+    if (NewState != FWPM_SERVICE_RUNNING) {
         return;
     }
-    if (InterlockedExchange(&g_WorkQueued, 1) == 0) {
-        IoQueueWorkItem(g_WorkItem, FpLoopbackRenew, DelayedWorkQueue, NULL);
-    } else {
-        ExReleaseRundownProtection(&g_Rundown);
+    FpLoopbackLock();
+    if (!g_Closing) {
+        g_Renew = TRUE;
+        FpLoopbackKick();
     }
+    FpLoopbackUnlock();
 }
 
 /* ---- Setting up ---- */
 
-/*
- * Undoes FpLoopbackPrepare(), also when that failed halfway. Once the change
- * notification has been subscribed to, g_Lock must not be held, because this
- * waits for FpLoopbackRenew().
- */
+/* Undoes FpLoopbackPrepare(), also when that failed halfway. */
 static VOID
 FpLoopbackUnprepare(VOID)
 {
+    NTSTATUS status;
     int version;
 
     if (g_BfeChanges != NULL) {
@@ -262,12 +289,19 @@ FpLoopbackUnprepare(VOID)
     }
     for (version = 0; version < FpIpVersions; version++) {
         if (g_CalloutIds[version] != 0) {
-            (VOID)FwpsCalloutUnregisterById0(g_CalloutIds[version]);
+            /* Its code must stay in place until this has succeeded. */
+            for (;;) {
+                status = FwpsCalloutUnregisterById0(g_CalloutIds[version]);
+                if (status != STATUS_DEVICE_BUSY && status != STATUS_FWP_IN_USE) {
+                    break;
+                }
+                FpLoopbackDelay(10);
+            }
+            NT_ASSERT(NT_SUCCESS(status));
             g_CalloutIds[version] = 0;
         }
     }
     ExWaitForRundownProtectionRelease(&g_Rundown);
-    FpLoopbackCloseEngine();
 
     /* This waits for packets that are being sent. */
     for (version = 0; version < FpIpVersions; version++) {
@@ -275,10 +309,6 @@ FpLoopbackUnprepare(VOID)
             (VOID)FwpsInjectionHandleDestroy0(g_Injection[version]);
             g_Injection[version] = NULL;
         }
-    }
-    if (g_WorkItem != NULL) {
-        IoFreeWorkItem(g_WorkItem);
-        g_WorkItem = NULL;
     }
     if (g_Pool != NULL) {
         NdisFreeNetBufferListPool(g_Pool);
@@ -300,9 +330,6 @@ FpLoopbackPrepare(VOID)
     NTSTATUS status = STATUS_INSUFFICIENT_RESOURCES;
     int version;
 
-    if (g_FpDevice == NULL) {
-        return STATUS_DEVICE_NOT_READY;
-    }
     ExInitializeRundownProtection(&g_Rundown);
 
     g_NdisObject = NdisAllocateGenericObject(NULL, FP_POOL_TAG, 0);
@@ -317,8 +344,7 @@ FpLoopbackPrepare(VOID)
     params.fAllocateNetBuffer = TRUE;
     params.PoolTag = FP_POOL_TAG;
     g_Pool = NdisAllocateNetBufferListPool(g_NdisObject, &params);
-    g_WorkItem = IoAllocateWorkItem(g_FpDevice);
-    if (g_Pool == NULL || g_WorkItem == NULL) {
+    if (g_Pool == NULL) {
         goto fail;
     }
 
@@ -346,7 +372,6 @@ FpLoopbackPrepare(VOID)
         }
     }
 
-    /* Last, see FpLoopbackUnprepare(). */
     status = FwpmBfeStateSubscribeChanges0(g_FpDevice, FpLoopbackBfeChanged, NULL, &g_BfeChanges);
     if (!NT_SUCCESS(status)) {
         g_BfeChanges = NULL;
@@ -360,6 +385,52 @@ fail:
     return status;
 }
 
+/* Opens or closes the session with the filter engine, as g_Users requires. */
+_Use_decl_annotations_
+static VOID
+FpLoopbackWork(PDEVICE_OBJECT DeviceObject, PVOID Context)
+{
+    NTSTATUS status = STATUS_SUCCESS;
+    BOOLEAN wanted, renew;
+    int attempts = 0;
+
+    UNREFERENCED_PARAMETER(DeviceObject);
+    UNREFERENCED_PARAMETER(Context);
+
+    for (;;) {
+        FpLoopbackLock();
+        wanted = g_Users != 0;
+        renew = g_Renew;
+        g_Renew = FALSE;
+        if (!renew && (wanted == (g_Engine != NULL) || (wanted && attempts >= FP_WFP_ATTEMPTS))) {
+            g_Status = status;
+            g_Working = FALSE;
+            KeSetEvent(&g_Settled, IO_NO_INCREMENT, FALSE);
+            FpLoopbackUnlock();
+            return;
+        }
+        FpLoopbackUnlock();
+
+        if (renew || !wanted) {
+            FpLoopbackCloseEngine();
+            attempts = 0;
+        }
+        if (!wanted) {
+            continue;
+        }
+
+        if (attempts != 0) {
+            FpLoopbackDelay(FP_WFP_PAUSE);
+        }
+        status = g_Prepared ? STATUS_SUCCESS : FpLoopbackPrepare();
+        if (NT_SUCCESS(status)) {
+            status = FpLoopbackOpenEngine();
+        }
+        /* If the engine is not running, we are told when it does. */
+        attempts = (status == STATUS_DEVICE_NOT_READY) ? FP_WFP_ATTEMPTS : attempts + 1;
+    }
+}
+
 _Use_decl_annotations_
 NTSTATUS
 FpLoopbackAddUser(VOID)
@@ -367,14 +438,26 @@ FpLoopbackAddUser(VOID)
     NTSTATUS status = STATUS_SUCCESS;
 
     FpLoopbackLock();
-    if (!g_Prepared) {
-        status = FpLoopbackPrepare();
+    if (g_WorkItem == NULL && g_FpDevice != NULL) {
+        g_WorkItem = IoAllocateWorkItem(g_FpDevice);
     }
-    if (NT_SUCCESS(status) && g_Engine == NULL) {
-        status = FpLoopbackOpenEngine();
+    if (g_WorkItem == NULL) {
+        FpLoopbackUnlock();
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
-    if (NT_SUCCESS(status)) {
-        g_Users++;
+
+    g_Users++;
+    if (g_Working || g_Engine == NULL) {
+        FpLoopbackKick();
+        while (g_Working) {
+            FpLoopbackUnlock();
+            (VOID)KeWaitForSingleObject(&g_Settled, Executive, KernelMode, FALSE, NULL);
+            FpLoopbackLock();
+        }
+        if (g_Engine == NULL) {
+            g_Users--;
+            status = NT_SUCCESS(g_Status) ? STATUS_DEVICE_NOT_READY : g_Status;
+        }
     }
     FpLoopbackUnlock();
     return status;
@@ -387,7 +470,7 @@ FpLoopbackRemoveUser(VOID)
     FpLoopbackLock();
     NT_ASSERT(g_Users != 0);
     if (--g_Users == 0) {
-        FpLoopbackCloseEngine();
+        FpLoopbackKick();
     }
     FpLoopbackUnlock();
 }
@@ -400,6 +483,7 @@ FpLoopbackInit(VOID)
     KIRQL irql;
 
     ExInitializePushLock(&g_Lock);
+    KeInitializeEvent(&g_Settled, NotificationEvent, TRUE);
 
     g_FpLoopback.State = FpModuleRunning;
     g_FpLoopback.MediaType = (NDIS_MEDIUM)FP_MEDIUM_NULL;
@@ -420,43 +504,76 @@ _Use_decl_annotations_
 VOID
 FpLoopbackDelete(VOID)
 {
-    /* No handle is open, so nobody can start anything new. */
+    /* No handle is open, so only the filter engine can still start something. */
+    FpLoopbackLock();
     NT_ASSERT(g_Users == 0);
+    g_Closing = TRUE;
+    while (g_Working) {
+        FpLoopbackUnlock();
+        (VOID)KeWaitForSingleObject(&g_Settled, Executive, KernelMode, FALSE, NULL);
+        FpLoopbackLock();
+    }
+    FpLoopbackUnlock();
+
     FpModuleRemove(&g_FpLoopback);
     FpGuardClose(&g_FpLoopback.SendGuard);
     if (g_Prepared) {
         FpLoopbackUnprepare();
     }
+    if (g_WorkItem != NULL) {
+        IoFreeWorkItem(g_WorkItem);
+        g_WorkItem = NULL;
+    }
 }
 
 /* ---- Sending ---- */
 
-/* Whether a packet to this address stays in the computer. */
+/*
+ * Whether a packet to this address stays in the computer. The address must be in
+ * use here, and not just be configured: another computer may have it, or there may
+ * be no route to it. The interface cannot be chosen when sending, so the route is
+ * looked up without one. An address can still go away before the packet is sent.
+ */
 static NTSTATUS
 FpLoopbackCheckAddress(_In_ const fp_loop_dest *Dest)
 {
     PMIB_UNICASTIPADDRESS_TABLE table = NULL;
-    const SOCKADDR_INET *own;
+    const MIB_UNICASTIPADDRESS_ROW *row;
+    MIB_IPFORWARD_ROW2 route;
+    SOCKADDR_INET to, from;
+    BOOLEAN own = FALSE;
     NTSTATUS status;
     ULONG i;
 
     if (Dest->loopback) {
         return STATUS_SUCCESS;
     }
-    status = GetUnicastIpAddressTable((ADDRESS_FAMILY)((Dest->family == FP_LOOP_IPV6) ? AF_INET6 : AF_INET), &table);
+    RtlZeroMemory(&to, sizeof(to));
+    if (Dest->family == FP_LOOP_IPV6) {
+        to.Ipv6.sin6_family = AF_INET6;
+        RtlCopyMemory(&to.Ipv6.sin6_addr, Dest->address, 16);
+    } else {
+        to.Ipv4.sin_family = AF_INET;
+        RtlCopyMemory(&to.Ipv4.sin_addr, Dest->address, 4);
+    }
+
+    status = GetUnicastIpAddressTable(to.si_family, &table);
     if (!NT_SUCCESS(status)) {
         return status;
     }
-    status = STATUS_NETWORK_UNREACHABLE;
-    for (i = 0; i < table->NumEntries && status != STATUS_SUCCESS; i++) {
-        own = &table->Table[i].Address;
-        if ((Dest->family == FP_LOOP_IPV6) ? RtlEqualMemory(&own->Ipv6.sin6_addr, Dest->address, 16)
-                                           : RtlEqualMemory(&own->Ipv4.sin_addr, Dest->address, 4)) {
-            status = STATUS_SUCCESS;
-        }
+    for (i = 0; i < table->NumEntries && !own; i++) {
+        row = &table->Table[i];
+        own = (BOOLEAN)((row->DadState == IpDadStatePreferred || row->DadState == IpDadStateDeprecated) &&
+                        ((to.si_family == AF_INET6)
+                             ? RtlEqualMemory(&row->Address.Ipv6.sin6_addr, &to.Ipv6.sin6_addr, 16)
+                             : RtlEqualMemory(&row->Address.Ipv4.sin_addr, &to.Ipv4.sin_addr, 4)));
     }
     FreeMibTable(table);
-    return status;
+    if (!own) {
+        return STATUS_NETWORK_UNREACHABLE;
+    }
+    status = GetBestRoute2(NULL, 0, NULL, &to, 0, &route, &from);
+    return (NT_SUCCESS(status) && route.Loopback) ? STATUS_SUCCESS : STATUS_NETWORK_UNREACHABLE;
 }
 
 static VOID NTAPI
@@ -511,7 +628,7 @@ FpLoopbackSend(PFP_OPEN Open, const UCHAR *Data, ULONG Length)
 
     /* It comes by FpLoopbackClassify(), which is where it is captured. */
     status = FwpsInjectNetworkSendAsync0(g_Injection[(dest.family == FP_LOOP_IPV6) ? FpIpv6 : FpIpv4],
-                                         Open,
+                                         (HANDLE)(ULONG_PTR)Open->Number,
                                          0,
                                          UNSPECIFIED_COMPARTMENT_ID,
                                          nbl,

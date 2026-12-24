@@ -108,7 +108,7 @@ FpCaptureNetBuffer(_In_ PFP_MODULE Module,
                    _In_ LONG Seconds,
                    _In_ LONG Microseconds,
                    _In_ BOOLEAN Excess,
-                   _In_opt_ const FP_OPEN *Sender)
+                   _In_ LONG64 Sender)
 {
     ULONG length = NET_BUFFER_DATA_LENGTH(NetBuffer);
     ULONG available = 0;
@@ -140,7 +140,7 @@ FpCaptureNetBuffer(_In_ PFP_MODULE Module,
         open = CONTAINING_RECORD(entry, FP_OPEN, Link);
 
         KeAcquireSpinLockAtDpcLevel(&open->Lock);
-        if ((open == Sender && open->SkipOwn) || (Excess && !open->Promiscuous)) {
+        if ((open->Number == Sender && open->SkipOwn) || (Excess && !open->Promiscuous)) {
             KeReleaseSpinLockFromDpcLevel(&open->Lock);
             continue;
         }
@@ -166,10 +166,9 @@ FpCaptureTime(_Out_ PLONG Seconds, _Out_ PLONG Microseconds)
     *Microseconds = (LONG)((now.QuadPart % 10000000) / 10);
 }
 
-/* Sender is the handle that sends the packets, if they are our own. */
 _Use_decl_annotations_
 VOID
-FpCapture(PFP_MODULE Module, PNET_BUFFER_LIST NetBufferLists, BOOLEAN Receive, const FP_OPEN *Sender)
+FpCapture(PFP_MODULE Module, PNET_BUFFER_LIST NetBufferLists, BOOLEAN Receive, LONG64 Sender)
 {
     PNET_BUFFER_LIST nbl;
     PNET_BUFFER nb;
@@ -198,7 +197,7 @@ FpCapture(PFP_MODULE Module, PNET_BUFFER_LIST NetBufferLists, BOOLEAN Receive, c
 
 _Use_decl_annotations_
 VOID
-FpCaptureLoopback(PNET_BUFFER_LIST NetBufferList, UINT32 Family, const FP_OPEN *Sender)
+FpCaptureLoopback(PNET_BUFFER_LIST NetBufferList, UINT32 Family, LONG64 Sender)
 {
     PNET_BUFFER nb;
     LONG seconds, microseconds;
@@ -235,7 +234,7 @@ FpSendNetBufferLists(NDIS_HANDLE FilterModuleContext,
         return;
     }
 
-    FpCapture(module, NetBufferLists, FALSE, NULL);
+    FpCapture(module, NetBufferLists, FALSE, 0);
     NdisFSendNetBufferLists(module->FilterHandle, NetBufferLists, PortNumber, SendFlags);
 }
 
@@ -314,7 +313,7 @@ FpReceiveNetBufferLists(NDIS_HANDLE FilterModuleContext,
      * Passing on what comes from below is allowed in every state, and because
      * nothing is kept there is no need for a return handler.
      */
-    FpCapture(module, NetBufferLists, TRUE, NULL);
+    FpCapture(module, NetBufferLists, TRUE, 0);
     if (ReadNoFence(&module->Sift) != 0) {
         FpReceiveSifted(module, NetBufferLists, PortNumber, ReceiveFlags);
         return;

@@ -49,7 +49,8 @@ typedef struct fp_loop_dest {
 
 /*
  * Checks a packet that is to be sent: the family must agree with the IP
- * header, and the lengths in that header with the length of the packet. The
+ * header, and the lengths in that header with the length of the packet. It must
+ * not bring a route of its own (the IPv4 options LSRR and SSRR). The
  * checksums and everything after the IP header are the sender's business.
  * Returns 1 if the packet is acceptable, 0 otherwise.
  */

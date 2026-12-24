@@ -195,7 +195,7 @@ FpOpenWrite(PFP_OPEN Open, const UCHAR *Data, ULONG Length)
     }
 
     /* NDIS does not show a filter its own frames. */
-    FpCapture(module, nbl, FALSE, Open);
+    FpCapture(module, nbl, FALSE, Open->Number);
 
     /* One count for the frame, and one until this thread is done with NDIS. */
     FpGuardHold(&module->SendGuard);

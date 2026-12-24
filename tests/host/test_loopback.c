@@ -93,6 +93,47 @@ test_check_ipv4(void)
 }
 
 static void
+test_check_options(void)
+{
+    static const struct {
+        uint8_t options[8];
+        int     ok;
+    } cases[] = {
+        {{0, 0, 0, 0, 0, 0, 0, 0}, 1},
+        {{1, 1, 1, 1, 1, 1, 1, 1}, 1},
+        {{1, 7, 7, 4, 0, 0, 0, 0}, 1},     /* record route */
+        {{7, 8, 4, 131, 131, 131, 131, 131}, 1}, /* its data is not looked at */
+        {{0, 131, 3, 4, 0, 0, 0, 0}, 1},   /* nothing counts after the end */
+        {{131, 7, 4, 192, 0, 2, 1, 0}, 0}, /* loose source route */
+        {{137, 7, 4, 192, 0, 2, 1, 0}, 0}, /* strict source route */
+        {{1, 131, 7, 4, 192, 0, 2, 1}, 0},
+        {{7, 3, 4, 137, 3, 4, 0, 0}, 0},
+        {{1, 1, 1, 1, 1, 1, 1, 131}, 0},
+        {{1, 1, 1, 1, 1, 1, 1, 7}, 0},     /* no length */
+        {{7, 0, 0, 0, 0, 0, 0, 0}, 0},
+        {{7, 1, 0, 0, 0, 0, 0, 0}, 0},
+        {{7, 9, 4, 0, 0, 0, 0, 0}, 0},     /* past the end of the header */
+        {{1, 1, 1, 1, 1, 1, 7, 2}, 1},
+    };
+    uint8_t p[4 + 28];
+    fp_loop_dest dest;
+    size_t i;
+
+    memset(p, 0, sizeof(p));
+    put_family(p, FP_LOOP_IPV4);
+    p[4] = 0x47;
+    p[7] = 28;
+    p[20] = 127;
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        memcpy(p + 24, cases[i].options, 8);
+        if (check(p, sizeof(p), &dest) != cases[i].ok) {
+            fprintf(stderr, "options %u\n", (unsigned)i);
+            CHECK(0);
+        }
+    }
+}
+
+static void
 test_check_ipv6(void)
 {
     uint8_t p[4 + 40 + 300];
@@ -242,6 +283,7 @@ int
 main(void)
 {
     test_check_ipv4();
+    test_check_options();
     test_check_ipv6();
     test_check_longest();
     test_wrap();

@@ -37,12 +37,14 @@ _Use_decl_annotations_
 NTSTATUS
 FpOpenCreate(PFP_OPEN *Open)
 {
+    static volatile LONG64 last;
     PFP_OPEN open = (PFP_OPEN)FpAllocate(sizeof(*open));
 
     *Open = open;
     if (open == NULL) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
+    open->Number = InterlockedIncrement64(&last);
     ExInitializePushLock(&open->RequestLock);
     KeInitializeSpinLock(&open->Lock);
     fp_capture_init(&open->Capture);

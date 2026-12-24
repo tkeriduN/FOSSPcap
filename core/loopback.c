@@ -63,6 +63,30 @@ fp_loop_get16(const uint8_t *p)
     return ((uint32_t)p[0] << 8) | p[1];
 }
 
+/*
+ * Whether the options of an IPv4 header leave the route to the network. A
+ * source route could take the packet out of the computer. So could options that
+ * somebody else reads differently, so they have to be well-formed.
+ */
+static int
+fp_loop_options_ok(const uint8_t *ip, uint32_t hdrlen)
+{
+    uint32_t i = 20;
+
+    while (i < hdrlen && ip[i] != 0) {
+        if (ip[i] == 1) {
+            i++;
+            continue;
+        }
+        if (ip[i] == 131 || ip[i] == 137)
+            return 0;
+        if (hdrlen - i < 2 || ip[i + 1] < 2 || ip[i + 1] > hdrlen - i)
+            return 0;
+        i += ip[i + 1];
+    }
+    return 1;
+}
+
 int
 fp_loop_check(const uint8_t *data, uint32_t len, fp_loop_dest *dest)
 {
@@ -81,7 +105,8 @@ fp_loop_check(const uint8_t *data, uint32_t len, fp_loop_dest *dest)
         if (len < 20 || ip[0] >> 4 != 4)
             return 0;
         hdrlen = (ip[0] & 15u) * 4;
-        if (hdrlen < 20 || hdrlen > len || fp_loop_get16(ip + 2) != len)
+        if (hdrlen < 20 || hdrlen > len || fp_loop_get16(ip + 2) != len ||
+            !fp_loop_options_ok(ip, hdrlen))
             return 0;
         memcpy(dest->address, ip + 16, 4);
         dest->loopback = dest->address[0] == 127;

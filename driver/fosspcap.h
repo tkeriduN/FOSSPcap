@@ -104,6 +104,7 @@ typedef struct _FP_OPEN {
     LIST_ENTRY   Link;        /* in Module->Opens */
     PFP_MODULE   Module;      /* NULL before binding and after the adapter went away */
     EX_PUSH_LOCK RequestLock;
+    LONG64       Number;      /* never used again for another handle, never 0 */
     BOOLEAN      Bound;       /* has been bound, under RequestLock */
     BOOLEAN      Closed;      /* no more control requests, under RequestLock */
     KSPIN_LOCK   Lock;        /* protects everything below */
@@ -185,16 +186,19 @@ NTSTATUS FpOpenControl(_Inout_ PFP_OPEN Open,
 _IRQL_requires_max_(APC_LEVEL)
 VOID FpModuleRemove(_Inout_ PFP_MODULE Module);
 
-/* recv.c: the data path. */
+/*
+ * recv.c: the data path. Sender is the number of the handle that sends the
+ * packets, or 0 if they are not ours.
+ */
 _IRQL_requires_max_(DISPATCH_LEVEL)
 VOID FpCapture(_In_ PFP_MODULE Module,
                _In_opt_ PNET_BUFFER_LIST NetBufferLists,
                _In_ BOOLEAN Receive,
-               _In_opt_ const FP_OPEN *Sender);
+               _In_ LONG64 Sender);
 
 /* The packets start with an IP header, and are captured with 'Family' in front of it. */
 _IRQL_requires_max_(DISPATCH_LEVEL)
-VOID FpCaptureLoopback(_In_ PNET_BUFFER_LIST NetBufferList, _In_ UINT32 Family, _In_opt_ const FP_OPEN *Sender);
+VOID FpCaptureLoopback(_In_ PNET_BUFFER_LIST NetBufferList, _In_ UINT32 Family, _In_ LONG64 Sender);
 
 FILTER_SEND_NET_BUFFER_LISTS    FpSendNetBufferLists;
 FILTER_RECEIVE_NET_BUFFER_LISTS FpReceiveNetBufferLists;
