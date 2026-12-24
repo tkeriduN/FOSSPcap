@@ -48,9 +48,11 @@ endif()
 add_library(fosspcap_core STATIC
     core/bpf.c
     core/bpf_validate.c
+    core/capture.c
     core/record.c
+    core/request.c
     core/ring.c)
-target_include_directories(fosspcap_core PUBLIC core)
+target_include_directories(fosspcap_core PUBLIC core include)
 fp_set_warnings(fosspcap_core)
 
 if(WIN32)

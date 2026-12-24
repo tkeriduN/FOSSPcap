@@ -94,7 +94,7 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             break;
     }
     do {
-        got = fp_ring_get(&ring, out, sizeof(out));
+        got = fp_ring_get(&ring, out, sizeof(out), UINT32_MAX);
         if (got % FP_REC_ALIGN != 0)
             abort();
     } while (got != 0);

@@ -12,18 +12,24 @@ endfunction()
 
 fp_add_test(test_bpf test_bpf.c)
 fp_add_test(test_ring test_ring.c)
+fp_add_test(test_capture test_capture.c)
+fp_add_test(test_request test_request.c)
+fp_add_test(test_names test_names.c "${PROJECT_SOURCE_DIR}/packetdll/names.c")
+target_include_directories(test_names PRIVATE "${PROJECT_SOURCE_DIR}/packetdll")
 
-# The fuzz target with a built-in pseudo-random driver, as a smoke test.
-fp_add_test(fuzz_core_smoke "${PROJECT_SOURCE_DIR}/tests/fuzz/fuzz_core.c")
-target_compile_definitions(fuzz_core_smoke PRIVATE FP_FUZZ_STANDALONE)
-
-# The real libFuzzer target, when the compiler has it.
-if(FOSSPCAP_FUZZ)
-    add_executable(fuzz_core "${PROJECT_SOURCE_DIR}/tests/fuzz/fuzz_core.c")
-    target_link_libraries(fuzz_core PRIVATE fosspcap_core)
-    target_compile_options(fuzz_core PRIVATE -fsanitize=fuzzer)
-    target_link_options(fuzz_core PRIVATE -fsanitize=fuzzer)
-endif()
+# The fuzz targets: with a built-in pseudo-random driver as a smoke test, and as
+# real libFuzzer targets when the compiler has it.
+foreach(_fp_fuzz fuzz_core fuzz_capture)
+    set(_fp_src "${PROJECT_SOURCE_DIR}/tests/fuzz/${_fp_fuzz}.c")
+    fp_add_test(${_fp_fuzz}_smoke "${_fp_src}")
+    target_compile_definitions(${_fp_fuzz}_smoke PRIVATE FP_FUZZ_STANDALONE)
+    if(FOSSPCAP_FUZZ)
+        add_executable(${_fp_fuzz} "${_fp_src}")
+        target_link_libraries(${_fp_fuzz} PRIVATE fosspcap_core)
+        target_compile_options(${_fp_fuzz} PRIVATE -fsanitize=fuzzer)
+        target_link_options(${_fp_fuzz} PRIVATE -fsanitize=fuzzer)
+    endif()
+endforeach()
 
 # Differential test against the BPF interpreter of the pinned libpcap.
 #
