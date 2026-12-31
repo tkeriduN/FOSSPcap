@@ -1,13 +1,17 @@
 # Packet.dll. SPDX-License-Identifier: BSD-3-Clause
 
-add_library(Packet SHARED packet_stub.c Packet.def)
+add_library(Packet SHARED packet.c adapters.c names.c
+    "${PROJECT_SOURCE_DIR}/core/sendqueue.c" Packet.def)
 target_include_directories(Packet PRIVATE
     "${PROJECT_SOURCE_DIR}/include"
+    "${PROJECT_SOURCE_DIR}/core"
     "${PROJECT_SOURCE_DIR}")
-target_link_libraries(Packet PRIVATE ws2_32)
+target_link_libraries(Packet PRIVATE iphlpapi ws2_32)
 set_target_properties(Packet PROPERTIES
     OUTPUT_NAME Packet
-    PREFIX "")
+    PREFIX ""
+    # Static C runtime, like wpcap.dll: nothing else has to be installed.
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 if(MSVC)
     target_compile_options(Packet PRIVATE /W4 /WX /utf-8)
 endif()

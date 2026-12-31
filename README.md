@@ -6,9 +6,32 @@ use, bundle and install silently: a kernel driver, `Packet.dll`, `wpcap.dll` and
 an installer, so that tools such as Wireshark and Nmap can capture and send
 link-layer traffic.
 
-> **Status: pre-alpha.** Nothing here is usable yet. The driver is an empty
-> pass-through filter and `Packet.dll` is a stub. Do not install it on a machine
-> you care about.
+> **Status: pre-alpha, test machines only.** Live capture, promiscuous mode and
+> sending on Ethernet adapters work in the automated tests, but builds are
+> test-signed and there is no installer. Do not install it on a machine you care
+> about.
+
+What does not work yet:
+
+- Loopback traffic, and Wi-Fi monitor mode.
+- Capture without administrator rights.
+- Sending on anything but Ethernet, and OID requests from applications, apart from
+  those that Windows itself can answer.
+- Promiscuous mode keeps packets for other computers away from Windows itself, except
+  on adapters with VMQ or SR-IOV, which also receive for virtual machines. It has not
+  been tried on adapters that belong to a team or a Hyper-V switch.
+- VLAN tags that the network adapter has removed are not shown. With offloading,
+  packets can appear larger than on the wire and outgoing ones without a final
+  checksum.
+
+## Npcap compatibility
+
+Some programs look for Npcap by name. Wireshark's start page only lists
+interfaces while a service called `npcap` or `npf` is running, and Nmap also needs
+that service and looks for the DLLs in `System32\Npcap`. FOSSPcap uses names of its
+own by default. The development installer's `-NpcapCompat` switch adds a service
+named `npcap`, which does nothing but run, and copies of the DLLs in that folder. It
+refuses to do so if Npcap is installed.
 
 ## Goals
 
@@ -30,13 +53,14 @@ link-layer traffic.
 
 | Path | Contents |
 |---|---|
-| `core/` | Portable C shared by the driver and host tests: BPF interpreter and validator, ring buffer, record format |
+| `core/` | Portable C shared by the driver and host tests: BPF interpreter and validator, ring buffer, record format, send and packet filter logic |
 | `driver/` | `fosspcap.sys`, an NDIS 6 lightweight filter driver |
-| `include/` | `Packet32.h`, the SDK header for `Packet.dll` |
+| `compat/` | The optional service named `npcap` |
+| `include/` | `Packet32.h`, the SDK header for `Packet.dll`, and the interface between it and the driver |
 | `packetdll/` | `Packet.dll` |
 | `wpcap/libpcap` | Upstream libpcap, pinned as a git submodule |
-| `scripts/vm/` | Scripts for installing development builds on a test VM |
-| `tests/` | Host unit tests and fuzzers |
+| `scripts/vm/` | Scripts for installing and testing development builds on a test VM |
+| `tests/` | Host unit tests and fuzzers, and programs that test an installed driver |
 
 ## Building
 
@@ -50,7 +74,9 @@ ctest --test-dir build --output-on-failure
 
 Everything Windows-specific is built by GitHub Actions; see
 [.github/workflows/build.yml](.github/workflows/build.yml) for the exact steps.
-The driver needs Visual Studio with the Windows Driver Kit, restored from NuGet
+Every run also installs the driver on the build machine, and captures and sends
+with it under Driver Verifier. The driver needs Visual Studio with the Windows
+Driver Kit, restored from NuGet
 (`nuget restore packages.config -PackagesDirectory packages`).
 
 ## Driver signing
